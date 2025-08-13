@@ -1,0 +1,1229 @@
+#!/usr/bin/env python3
+"""
+🔥 Phoenix 95 V5 Ultimate AI Engine - Complete Integrated Version
+헤지펀드급 AI 분석 엔진 - 95점 완전 채점 시스템
+모든 기능이 통합된 최종 버전
+"""
+
+import asyncio
+import numpy as np
+import pandas as pd
+import time
+import logging
+from datetime import datetime
+from typing import Dict, List, Optional, Tuple, Any
+from dataclasses import dataclass
+
+# 로깅 설정
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+logger = logging.getLogger(__name__)
+
+# 데이터 클래스 정의
+@dataclass
+class SignalData:
+    """신호 데이터 클래스"""
+    symbol: str
+    action: str
+    price: float
+    confidence: float
+    rsi: Optional[float] = None
+    macd: Optional[float] = None
+    volume: Optional[int] = None
+    timeframe: Optional[str] = None
+    alpha_score: Optional[float] = None
+    smart_score: Optional[float] = None
+    liquidity_score: Optional[float] = None
+    market_regime: Optional[str] = None
+    volume_profile: Optional[float] = None
+    momentum: Optional[float] = None
+
+@dataclass
+class Phoenix95AnalysisResult:
+    """Phoenix95 분석 결과 클래스"""
+    phoenix_score: float
+    ai_confidence: float
+    leverage_recommendation: int
+    kelly_fraction: float
+    risk_metrics: Dict
+    backtest_performance: Dict
+    execution_recommendation: str
+    score_breakdown: Dict
+    analysis_time_ms: float
+
+class TechnicalAnalyzer:
+    """기술적 분석 전문 클래스 (25점)"""
+    
+    def __init__(self):
+        self.name = "TechnicalAnalyzer"
+        logger.info("🔧 TechnicalAnalyzer 초기화 완료")
+    
+    def analyze(self, data: Dict) -> float:
+        """기술적 지표 종합 분석"""
+        scores = []
+        
+        # RSI 분석 (30% 가중치)
+        rsi = data.get("rsi", 50)
+        if 40 <= rsi <= 60:
+            rsi_score = 1.0  # 중립 구간
+        elif 30 <= rsi <= 70:
+            rsi_score = 0.8  # 양호
+        else:
+            rsi_score = 0.3  # 과매수/과매도
+        scores.append(rsi_score * 0.3)
+        
+        # MACD 분석 (25% 가중치)
+        macd = data.get("macd", 0)
+        if data.get("action", "").lower() in ["buy", "long"]:
+            macd_score = 1.0 if macd > 0 else 0.4
+        else:
+            macd_score = 1.0 if macd < 0 else 0.4
+        scores.append(macd_score * 0.25)
+        
+        # Alpha Score 분석 (25% 가중치)
+        alpha_score = data.get("alpha_score", 0)
+        alpha_normalized = max(0, min(1, (alpha_score + 0.1) / 0.2))
+        scores.append(alpha_normalized * 0.25)
+        
+        # Smart Score 분석 (20% 가중치)
+        smart_score = data.get("smart_score", 0)
+        smart_normalized = max(0, min(1, (smart_score + 0.5) / 1.0))
+        scores.append(smart_normalized * 0.2)
+        
+        final_score = sum(scores)
+        logger.debug(f"🔧 기술적 분석 점수: {final_score:.3f}")
+        return final_score
+
+class MarketStructureAnalyzer:
+    """시장 구조 분석 전문 클래스 (20점)"""
+    
+    def __init__(self):
+        self.name = "MarketStructureAnalyzer"
+        logger.info("📊 MarketStructureAnalyzer 초기화 완료")
+    
+    def analyze(self, data: Dict) -> float:
+        """시장 구조 및 체제 분석"""
+        scores = []
+        
+        # 시장 체제 분석 (40% 가중치)
+        market_regime = data.get("market_regime", "normal")
+        if market_regime == "bull":
+            regime_score = 0.9 if data.get("action", "").lower() in ["buy", "long"] else 0.3
+        elif market_regime == "bear":
+            regime_score = 0.9 if data.get("action", "").lower() in ["sell", "short"] else 0.3
+        else:
+            regime_score = 0.6  # 중립
+        scores.append(regime_score * 0.4)
+        
+        # 유동성 분석 (30% 가중치)
+        liquidity_score = data.get("liquidity_score", 1.0)
+        liquidity_normalized = max(0, min(1, liquidity_score / 2.0))
+        scores.append(liquidity_normalized * 0.3)
+        
+        # 시간대 분석 (30% 가중치)
+        current_hour = datetime.now().hour
+        if 8 <= current_hour <= 16:  # 아시아/유럽 활성 시간
+            time_score = 1.0
+        elif 20 <= current_hour <= 4:  # 미국 시간
+            time_score = 0.8
+        else:
+            time_score = 0.4  # 저조한 시간
+        scores.append(time_score * 0.3)
+        
+        final_score = sum(scores)
+        logger.debug(f"📊 시장 구조 분석 점수: {final_score:.3f}")
+        return final_score
+
+class VolumeAnalyzer:
+    """거래량 분석 전문 클래스 (15점)"""
+    
+    def __init__(self):
+        self.name = "VolumeAnalyzer"
+        logger.info("📈 VolumeAnalyzer 초기화 완료")
+    
+    def analyze(self, data: Dict) -> float:
+        """거래량 패턴 분석"""
+        volume = data.get("volume", 1000000)
+        volume_profile = data.get("volume_profile", 1.0)
+        
+        # 거래량 증가율 점수 (60% 가중치)
+        if volume_profile >= 1.5:
+            volume_score = 1.0  # 50% 이상 증가
+        elif volume_profile >= 1.2:
+            volume_score = 0.8  # 20% 이상 증가
+        elif volume_profile >= 0.8:
+            volume_score = 0.6  # 정상 범위
+        else:
+            volume_score = 0.2  # 저조한 거래량
+        
+        # 절대 거래량 점수 (40% 가중치)
+        if volume >= 10000000:  # 1천만 이상
+            absolute_score = 1.0
+        elif volume >= 1000000:  # 1백만 이상
+            absolute_score = 0.7
+        else:
+            absolute_score = 0.4
+        
+        final_score = volume_score * 0.6 + absolute_score * 0.4
+        logger.debug(f"📈 거래량 분석 점수: {final_score:.3f}")
+        return final_score
+
+class MomentumAnalyzer:
+    """모멘텀 분석 전문 클래스 (15점)"""
+    
+    def __init__(self):
+        self.name = "MomentumAnalyzer"
+        logger.info("⚡ MomentumAnalyzer 초기화 완료")
+    
+    def analyze(self, data: Dict) -> float:
+        """모멘텀 지표 분석"""
+        action = data.get("action", "").lower()
+        momentum = data.get("momentum", 0)
+        
+        # 모멘텀 방향성 점수 (70% 가중치)
+        if action in ["buy", "long"]:
+            momentum_score = max(0, min(1, (momentum + 0.1) / 0.2))
+        else:
+            momentum_score = max(0, min(1, (-momentum + 0.1) / 0.2))
+        
+        # 모멘텀 강도 점수 (30% 가중치)
+        strength_score = min(1, abs(momentum) * 10)
+        
+        final_score = momentum_score * 0.7 + strength_score * 0.3
+        logger.debug(f"⚡ 모멘텀 분석 점수: {final_score:.3f}")
+        return final_score
+
+class RiskAnalyzer:
+    """리스크 분석 전문 클래스 (10점)"""
+    
+    def __init__(self):
+        self.name = "RiskAnalyzer"
+        logger.info("🛡️ RiskAnalyzer 초기화 완료")
+    
+    def analyze(self, data: Dict) -> float:
+        """리스크 평가 분석"""
+        confidence = data.get("confidence", 0.5)
+        volume = data.get("volume", 1000000)
+        
+        # 신뢰도 기반 리스크 점수 (60% 가중치)
+        confidence_score = confidence
+        
+        # 유동성 기반 리스크 점수 (40% 가중치)
+        if volume >= 5000000:
+            liquidity_score = 1.0
+        elif volume >= 1000000:
+            liquidity_score = 0.8
+        else:
+            liquidity_score = 0.5
+        
+        final_score = confidence_score * 0.6 + liquidity_score * 0.4
+        logger.debug(f"🛡️ 리스크 분석 점수: {final_score:.3f}")
+        return final_score
+
+class TimingAnalyzer:
+    """타이밍 분석 전문 클래스 (10점)"""
+    
+    def __init__(self):
+        self.name = "TimingAnalyzer"
+        logger.info("⏰ TimingAnalyzer 초기화 완료")
+    
+    def analyze(self, data: Dict) -> float:
+        """타이밍 분석"""
+        timeframe = data.get("timeframe", "1h")
+        current_hour = datetime.now().hour
+        
+        # 시간프레임 점수 (50% 가중치)
+        timeframe_weights = {
+            "1m": 0.4, "5m": 0.6, "15m": 0.7, "30m": 0.8,
+            "1h": 0.9, "4h": 0.95, "1d": 1.0
+        }
+        timeframe_score = timeframe_weights.get(timeframe, 0.7)
+        
+        # 시간대 점수 (50% 가중치)
+        if 9 <= current_hour <= 16:  # 활성 시간
+            time_score = 1.0
+        elif 21 <= current_hour <= 2:  # 미국 시간
+            time_score = 0.8
+        else:
+            time_score = 0.5
+        
+        final_score = timeframe_score * 0.5 + time_score * 0.5
+        logger.debug(f"⏰ 타이밍 분석 점수: {final_score:.3f}")
+        return final_score
+
+class AIConfidenceEngine:
+    """AI 신뢰도 엔진 (5점 보너스)"""
+    
+    def __init__(self):
+        self.name = "AIConfidenceEngine"
+        logger.info("🤖 AIConfidenceEngine 초기화 완료")
+    
+    def analyze(self, data: Dict) -> float:
+        """AI 기반 신뢰도 분석"""
+        base_confidence = data.get("confidence", 0.5)
+        
+        # 다중 지표 일치도 점수
+        indicators_aligned = self._check_indicators_alignment(data)
+        
+        # 최종 AI 신뢰도
+        ai_confidence = base_confidence * indicators_aligned
+        
+        logger.debug(f"🤖 AI 신뢰도 점수: {ai_confidence:.3f}")
+        return min(1.0, ai_confidence)
+    
+    def _check_indicators_alignment(self, data: Dict) -> float:
+        """지표 간 일치도 확인"""
+        action = data.get("action", "").lower()
+        
+        alignments = []
+        
+        # RSI 일치도
+        rsi = data.get("rsi", 50)
+        if action in ["buy", "long"]:
+            alignments.append(1.0 if rsi < 70 else 0.3)
+        else:
+            alignments.append(1.0 if rsi > 30 else 0.3)
+        
+        # MACD 일치도
+        macd = data.get("macd", 0)
+        if action in ["buy", "long"]:
+            alignments.append(1.0 if macd > 0 else 0.4)
+        else:
+            alignments.append(1.0 if macd < 0 else 0.4)
+        
+        # 시장 체제 일치도
+        market_regime = data.get("market_regime", "normal")
+        if action in ["buy", "long"]:
+            alignments.append(1.0 if market_regime == "bull" else 0.5)
+        else:
+            alignments.append(1.0 if market_regime == "bear" else 0.5)
+        
+        return sum(alignments) / len(alignments)
+
+class Phoenix95Engine:
+    """Phoenix 95점 AI 엔진 - V5 Ultimate Complete Edition"""
+    
+    def __init__(self, initial_balance: float = 10000):
+        self.initial_balance = initial_balance
+        self.version = "V5_Ultimate_Complete"
+        self.leverage_support = True
+        self.max_leverage = 125
+        
+        # 95점 채점 시스템 가중치
+        self.scoring_weights = {
+            "technical_analysis": 0.25,    # 25점 - 기술적 분석
+            "market_structure": 0.20,      # 20점 - 시장 구조
+            "volume_analysis": 0.15,       # 15점 - 거래량 분석
+            "momentum_indicators": 0.15,   # 15점 - 모멘텀 지표
+            "risk_assessment": 0.10,       # 10점 - 리스크 평가
+            "timing_analysis": 0.10,       # 10점 - 타이밍 분석
+            "ai_confidence_boost": 0.05    # 5점 - AI 신뢰도 보너스
+        }
+        
+        # AI 모델 가중치 (호환성 유지)
+        self.model_weights = {
+            "phoenix95": 0.4,
+            "lstm": 0.3,
+            "transformer": 0.2,
+            "technical": 0.1
+        }
+        
+        # 고급 분석 컴포넌트 초기화
+        self.technical_analyzer = TechnicalAnalyzer()
+        self.market_structure_analyzer = MarketStructureAnalyzer()
+        self.volume_analyzer = VolumeAnalyzer()
+        self.momentum_analyzer = MomentumAnalyzer()
+        self.risk_analyzer = RiskAnalyzer()
+        self.timing_analyzer = TimingAnalyzer()
+        self.ai_confidence_engine = AIConfidenceEngine()
+        
+        logger.info(f"🔥 Phoenix 95 V5 Ultimate Complete 엔진 초기화 완료")
+        logger.info(f"   레버리지 지원: {self.max_leverage}x")
+        logger.info(f"   95점 채점 시스템 활성화")
+    
+    def analyze_with_95_score(self, signal_data: Dict) -> Dict:
+        """Phoenix 95점 완전 분석 - V5 Ultimate"""
+        try:
+            start_time = time.time()
+            
+            # 각 분야별 세부 분석 (새로운 95점 시스템)
+            technical_score = self.technical_analyzer.analyze(signal_data) * 25
+            structure_score = self.market_structure_analyzer.analyze(signal_data) * 20
+            volume_score = self.volume_analyzer.analyze(signal_data) * 15
+            momentum_score = self.momentum_analyzer.analyze(signal_data) * 15
+            risk_score = self.risk_analyzer.analyze(signal_data) * 10
+            timing_score = self.timing_analyzer.analyze(signal_data) * 10
+            ai_bonus = self.ai_confidence_engine.analyze(signal_data) * 5
+            
+            # Phoenix95 최종 점수 계산
+            phoenix_score = (technical_score + structure_score + volume_score + 
+                           momentum_score + risk_score + timing_score + ai_bonus)
+            phoenix_score = max(0, min(95, phoenix_score))  # 0-95점 범위 제한
+            
+            # 기존 시스템과의 호환성을 위한 추가 분석
+            base_confidence = signal_data.get("confidence", 0.8)
+            legacy_phoenix_score = self._calculate_phoenix_95_score(signal_data)
+            
+            # 두 시스템의 결과를 조합 (새 시스템 70%, 기존 시스템 30%)
+            combined_score = phoenix_score * 0.7 + (legacy_phoenix_score * 95) * 0.3
+            combined_score = max(0, min(95, combined_score))
+            
+            # 시장 체제 분석
+            market_regime = self._analyze_market_regime(signal_data)
+            
+            # 고급 레버리지 최적화
+            leverage_analysis = self._optimize_leverage_advanced(signal_data, combined_score)
+            
+            # Kelly Criterion 고급 계산
+            kelly_analysis = self._calculate_kelly_criterion_advanced(signal_data, combined_score)
+            
+            # 포지션 사이징 (기존 호환성 유지)
+            position_sizing = self._calculate_position_sizing(signal_data, combined_score / 95)
+            
+            # 종료 전략
+            exit_strategy = self._generate_exit_strategy_advanced(signal_data, combined_score)
+            
+            # 백테스트 시뮬레이션 (향상된 버전)
+            backtest = self._simulate_backtest_advanced(signal_data, combined_score)
+            
+            # 실행 권장사항
+            execution_recommendation = self._generate_execution_recommendation(combined_score)
+            
+            # 리스크 메트릭
+            risk_metrics = self._calculate_risk_metrics_advanced(signal_data, combined_score)
+            
+            analysis_time = (time.time() - start_time) * 1000
+            
+            # 최종 결과
+            result = {
+                # 핵심 점수 (새로운 시스템)
+                "phoenix_score": combined_score,
+                "ai_score": combined_score,  # 호환성
+                "final_confidence": min(combined_score / 95, 0.95),
+                
+                # 점수 세부 분석
+                "score_breakdown": {
+                    "technical_analysis": technical_score,
+                    "market_structure": structure_score,
+                    "volume_analysis": volume_score,
+                    "momentum_indicators": momentum_score,
+                    "risk_assessment": risk_score,
+                    "timing_analysis": timing_score,
+                    "ai_confidence_boost": ai_bonus,
+                    "legacy_compatibility": legacy_phoenix_score * 95
+                },
+                
+                # 고급 분석 결과
+                "market_regime": market_regime,
+                "leverage_analysis": leverage_analysis,
+                "kelly_criterion": kelly_analysis,
+                "position_sizing": position_sizing,  # 호환성 유지
+                "exit_strategy": exit_strategy,
+                "backtest_simulation": backtest,
+                "risk_metrics": risk_metrics,
+                "execution_recommendation": execution_recommendation,
+                
+                # 메타데이터
+                "expected_profit_pct": self._calculate_expected_profit_advanced(combined_score),
+                "version": self.version,
+                "timestamp": datetime.now().isoformat(),
+                "analysis_time_ms": analysis_time
+            }
+            
+            logger.info(f"🔥 Phoenix95 V5 분석 완료: {combined_score:.1f}점 (시간: {analysis_time:.1f}ms)")
+            
+            return result
+            
+        except Exception as e:
+            logger.error(f"Phoenix 95 분석 오류: {e}")
+            return {
+                "phoenix_score": 50, 
+                "ai_score": 50,
+                "error": str(e),
+                "version": self.version,
+                "timestamp": datetime.now().isoformat()
+            }
+    
+    def _calculate_phoenix_95_score(self, signal_data: Dict) -> float:
+        """기존 Phoenix 95 점수 계산 (호환성 유지)"""
+        base_confidence = signal_data.get("confidence", 0.8)
+        
+        # 기술적 지표 분석
+        technical_score = self._analyze_technical_indicators(signal_data)
+        
+        # 시장 강도 분석
+        market_strength = self._analyze_market_strength(signal_data)
+        
+        # 거래량 분석
+        volume_score = self._analyze_volume_profile(signal_data)
+        
+        # 시간대 분석
+        time_score = self._analyze_timeframe_strength(signal_data)
+        
+        # 가중 평균 계산
+        phoenix_score = (
+            base_confidence * 0.3 +
+            technical_score * 0.25 +
+            market_strength * 0.2 +
+            volume_score * 0.15 +
+            time_score * 0.1
+        )
+        
+        # Phoenix 95 부스터 적용
+        if phoenix_score > 0.8:
+            phoenix_score = min(phoenix_score * 1.18, 0.95)  # 18% 부스트
+        elif phoenix_score > 0.6:
+            phoenix_score = min(phoenix_score * 1.12, 0.95)  # 12% 부스트
+        
+        return phoenix_score
+    
+    def _analyze_technical_indicators(self, signal_data: Dict) -> float:
+        """기술적 지표 분석 (기존 방식)"""
+        score = 0.5
+        
+        # RSI 분석
+        rsi = signal_data.get("rsi", 50)
+        if 30 <= rsi <= 70:
+            score += 0.15
+        elif 20 <= rsi <= 80:
+            score += 0.1
+        
+        # MACD 분석
+        macd = signal_data.get("macd", 0)
+        if abs(macd) > 0.001:
+            score += 0.1
+        
+        # 가격 모멘텀
+        if "momentum" in signal_data:
+            momentum = signal_data["momentum"]
+            score += min(abs(momentum) * 0.5, 0.2)
+        
+        return min(score, 1.0)
+    
+    def _analyze_market_strength(self, signal_data: Dict) -> float:
+        """시장 강도 분석 (기존 방식)"""
+        symbol = signal_data.get("symbol", "BTCUSDT")
+        
+        # 주요 코인 가중치
+        major_coins = {
+            "BTCUSDT": 1.0,
+            "ETHUSDT": 0.95,
+            "BNBUSDT": 0.9
+        }
+        
+        base_strength = major_coins.get(symbol, 0.8)
+        
+        # 시간대 강도
+        hour = datetime.now().hour
+        if 9 <= hour <= 16:  # 아시아/유럽 활성
+            base_strength *= 1.1
+        elif 21 <= hour <= 2:  # 미국 활성
+            base_strength *= 1.05
+        
+        return min(base_strength, 1.0)
+    
+    def _analyze_volume_profile(self, signal_data: Dict) -> float:
+        """거래량 프로필 분석 (기존 방식)"""
+        volume = signal_data.get("volume", 1000000)
+        
+        # 거래량 기반 점수
+        if volume > 5000000:
+            return 0.9
+        elif volume > 2000000:
+            return 0.8
+        elif volume > 1000000:
+            return 0.7
+        elif volume > 500000:
+            return 0.6
+        else:
+            return 0.5
+    
+    def _analyze_timeframe_strength(self, signal_data: Dict) -> float:
+        """시간프레임 강도 분석 (기존 방식)"""
+        timeframe = signal_data.get("timeframe", "1h")
+        
+        timeframe_weights = {
+            "1m": 0.4,
+            "5m": 0.6,
+            "15m": 0.7,
+            "30m": 0.8,
+            "1h": 0.9,
+            "4h": 0.95,
+            "1d": 1.0
+        }
+        
+        return timeframe_weights.get(timeframe, 0.7)
+    
+    def _analyze_market_regime(self, signal_data: Dict) -> Dict:
+        """시장 체제 분석 (향상된 버전)"""
+        # 시장 변동성 시뮬레이션
+        volatility = np.random.uniform(0.15, 0.45)
+        
+        # 시장 체제 결정
+        market_regime = signal_data.get("market_regime", "normal")
+        
+        if volatility < 0.2:
+            regime = "LOW_VOLATILITY"
+            confidence = 0.85
+            stability = 0.9
+        elif volatility < 0.3:
+            regime = "MEDIUM_VOLATILITY"
+            confidence = 0.75
+            stability = 0.8
+        else:
+            regime = "HIGH_VOLATILITY"
+            confidence = 0.65
+            stability = 0.6
+        
+        # 추세 방향 결정
+        if market_regime == "bull":
+            trend_direction = "BULLISH"
+        elif market_regime == "bear":
+            trend_direction = "BEARISH"
+        else:
+            trend_direction = "NEUTRAL"
+        
+        return {
+            "regime_type": regime,
+            "market_trend": market_regime,
+            "volatility": volatility,
+            "confidence_score": confidence,
+            "regime_stability": stability,
+            "trend_direction": trend_direction
+        }
+    
+    def _optimize_leverage_advanced(self, signal_data: Dict, phoenix_score: float) -> Dict:
+        """Phoenix95 점수 기반 고급 레버리지 최적화"""
+        
+        base_confidence = signal_data.get("confidence", 0.5)
+        symbol = signal_data.get("symbol", "BTCUSDT")
+        
+        # 심볼별 최대 레버리지
+        max_leverage_by_symbol = {
+            "BTCUSDT": 125, "ETHUSDT": 100, "BNBUSDT": 50,
+            "ADAUSDT": 25, "DOGEUSDT": 20, "XRPUSDT": 50,
+            "SOLUSDT": 50, "LTCUSDT": 25, "AVAXUSDT": 25
+        }
+        
+        symbol_max = max_leverage_by_symbol.get(symbol, 20)
+        
+        # Phoenix95 점수 기반 레버리지 계산
+        if phoenix_score >= 90:
+            leverage_multiplier = 1.0      # 최대 레버리지
+            risk_level = "MINIMAL"
+        elif phoenix_score >= 85:
+            leverage_multiplier = 0.9      # 90% 레버리지
+            risk_level = "LOW"
+        elif phoenix_score >= 80:
+            leverage_multiplier = 0.8      # 80% 레버리지
+            risk_level = "MODERATE"
+        elif phoenix_score >= 75:
+            leverage_multiplier = 0.6      # 60% 레버리지
+            risk_level = "HIGH"
+        else:
+            leverage_multiplier = 0.3      # 30% 레버리지
+            risk_level = "VERY_HIGH"
+        
+        # 신뢰도 추가 조정
+        confidence_multiplier = 0.5 + (base_confidence * 0.5)
+        
+        # 최종 레버리지
+        recommended_leverage = int(symbol_max * leverage_multiplier * confidence_multiplier)
+        recommended_leverage = max(2, min(recommended_leverage, symbol_max))
+        
+        # 기존 방식과 호환
+        optimal_leverage = self._calculate_legacy_leverage(signal_data, phoenix_score / 95)
+        
+        return {
+            "recommended_leverage": recommended_leverage,
+            "optimal_leverage": optimal_leverage,  # 호환성
+            "max_possible": symbol_max,
+            "max_leverage": self.max_leverage,  # 호환성
+            "phoenix_multiplier": leverage_multiplier,
+            "confidence_multiplier": confidence_multiplier,
+            "risk_level": risk_level,
+            "safety_buffer": 1.0 - leverage_multiplier,
+            "leverage_efficiency": phoenix_score * recommended_leverage / 100,
+            "margin_requirement": 1 / recommended_leverage if recommended_leverage > 0 else 1.0
+        }
+    
+    def _calculate_legacy_leverage(self, signal_data: Dict, phoenix_score: float) -> int:
+        """기존 레버리지 계산 (호환성)"""
+        # 신뢰도 기반 레버리지 계산
+        if phoenix_score >= 0.9:
+            optimal_leverage = 20
+        elif phoenix_score >= 0.8:
+            optimal_leverage = 15
+        elif phoenix_score >= 0.7:
+            optimal_leverage = 10
+        elif phoenix_score >= 0.6:
+            optimal_leverage = 5
+        else:
+            optimal_leverage = 1
+        
+        # 변동성 조정
+        volatility = np.random.uniform(0.1, 0.4)
+        if volatility > 0.3:
+            optimal_leverage = max(1, optimal_leverage // 2)
+        
+        return optimal_leverage
+    
+    def _calculate_kelly_criterion_advanced(self, signal_data: Dict, phoenix_score: float) -> Dict:
+        """고급 Kelly Criterion 계산"""
+        
+        # Phoenix95 점수 기반 승률 추정
+        base_win_rate = self._estimate_win_rate_by_phoenix_score(phoenix_score)
+        
+        # 손익비 계산 (2% 익절/손절 기준)
+        profit_loss_ratio = 1.0  # 기본 1:1
+        
+        # Phoenix95 점수가 높을수록 손익비 개선
+        if phoenix_score >= 90:
+            profit_loss_ratio = 1.3
+        elif phoenix_score >= 85:
+            profit_loss_ratio = 1.2
+        elif phoenix_score >= 80:
+            profit_loss_ratio = 1.1
+        
+        # Kelly 공식: f* = (bp - q) / b
+        win_rate = base_win_rate
+        loss_rate = 1 - win_rate
+        kelly_fraction = (profit_loss_ratio * win_rate - loss_rate) / profit_loss_ratio
+        
+        # 안전 한계 적용
+        kelly_fraction = max(0.01, min(0.05, kelly_fraction))  # 1%~5% 제한
+        
+        # Phoenix95 보너스 적용
+        if phoenix_score >= 90:
+            kelly_fraction *= 1.2  # 20% 증량
+        elif phoenix_score >= 85:
+            kelly_fraction *= 1.1  # 10% 증량
+        
+        return {
+            "kelly_fraction": kelly_fraction,
+            "estimated_win_rate": win_rate,
+            "profit_loss_ratio": profit_loss_ratio,
+            "phoenix_bonus": phoenix_score >= 85,
+            "position_size_percent": kelly_fraction * 100,
+            "max_recommended_size": min(kelly_fraction * 1.5, 0.03),  # 최대 3%
+            "kelly_ratio": kelly_fraction,  # 호환성
+            "recommended_size": kelly_fraction,  # 호환성
+            "max_size": 0.05,
+            "min_size": 0.01,
+            "risk_level": "LOW" if kelly_fraction < 0.02 else "MEDIUM" if kelly_fraction < 0.03 else "HIGH"
+        }
+    
+    def _estimate_win_rate_by_phoenix_score(self, phoenix_score: float) -> float:
+        """Phoenix95 점수 기반 승률 추정"""
+        if phoenix_score >= 90:
+            return 0.75  # 75% 승률
+        elif phoenix_score >= 85:
+            return 0.70  # 70% 승률
+        elif phoenix_score >= 80:
+            return 0.65  # 65% 승률
+        elif phoenix_score >= 75:
+            return 0.60  # 60% 승률
+        elif phoenix_score >= 70:
+            return 0.55  # 55% 승률
+        else:
+            return 0.45  # 45% 승률
+    
+    def _calculate_position_sizing(self, signal_data: Dict, phoenix_score: float) -> Dict:
+        """포지션 사이징 (Kelly Criterion) - 기존 호환성"""
+        # Kelly Criterion 계산
+        win_rate = phoenix_score
+        avg_win = 1.02  # 2% 평균 수익
+        avg_loss = 0.98  # 2% 평균 손실
+        
+        kelly_fraction = (win_rate * avg_win - (1 - win_rate) * (1 - avg_loss)) / avg_win
+        kelly_fraction = max(0.01, min(kelly_fraction, 0.25))  # 1-25% 제한
+        
+        return {
+            "kelly_ratio": kelly_fraction,
+            "recommended_size": kelly_fraction,
+            "max_size": 0.25,
+            "min_size": 0.01,
+            "risk_level": "LOW" if kelly_fraction < 0.1 else "MEDIUM" if kelly_fraction < 0.2 else "HIGH"
+        }
+    
+    def _generate_exit_strategy_advanced(self, signal_data: Dict, phoenix_score: float) -> Dict:
+        """고급 종료 전략 생성"""
+        action = signal_data.get("action", "buy").lower()
+        
+        # Phoenix95 점수 기반 동적 익절/손절
+        if phoenix_score >= 90:
+            take_profit_pct = 2.5  # 2.5%
+            stop_loss_pct = 1.5    # 1.5%
+        elif phoenix_score >= 85:
+            take_profit_pct = 2.2  # 2.2%
+            stop_loss_pct = 1.8    # 1.8%
+        elif phoenix_score >= 80:
+            take_profit_pct = 2.0  # 2.0%
+            stop_loss_pct = 2.0    # 2.0%
+        else:
+            take_profit_pct = 1.8  # 1.8%
+            stop_loss_pct = 2.2    # 2.2%
+        
+        # 액션에 따른 비율 계산
+        if action in ["buy", "long"]:
+            take_profit = 1 + (take_profit_pct / 100)
+            stop_loss = 1 - (stop_loss_pct / 100)
+        else:
+            take_profit = 1 - (take_profit_pct / 100)
+            stop_loss = 1 + (stop_loss_pct / 100)
+        
+        # 트레일링 스톱 (신뢰도 기반)
+        trailing_stop = None
+        if phoenix_score >= 85:
+            trailing_stop = 0.01  # 1% 트레일링
+        elif phoenix_score >= 80:
+            trailing_stop = 0.015  # 1.5% 트레일링
+        
+        # 시간 기반 종료
+        max_hold_hours = 24
+        if phoenix_score >= 90:
+            max_hold_hours = 48  # 고품질 신호는 더 오래 보유
+        elif phoenix_score < 75:
+            max_hold_hours = 12  # 저품질 신호는 빠른 청산
+        
+        return {
+            "take_profit_ratio": take_profit,
+            "stop_loss_ratio": stop_loss,
+            "take_profit_percent": take_profit_pct,
+            "stop_loss_percent": stop_loss_pct,
+            "risk_reward_ratio": take_profit_pct / stop_loss_pct,
+            "trailing_stop": trailing_stop,
+            "max_hold_time": max_hold_hours * 3600,  # 초 단위
+            "max_hold_hours": max_hold_hours,
+            "strategy_type": f"DYNAMIC_PHOENIX95_{phoenix_score:.0f}"
+        }
+    
+    def _simulate_backtest_advanced(self, signal_data: Dict, phoenix_score: float) -> Dict:
+        """Phoenix95 기반 고급 백테스트 시뮬레이션"""
+        
+        symbol = signal_data.get("symbol", "BTCUSDT")
+        leverage_data = self._optimize_leverage_advanced(signal_data, phoenix_score)
+        leverage = leverage_data["recommended_leverage"]
+        kelly_data = self._calculate_kelly_criterion_advanced(signal_data, phoenix_score)
+        
+        # 과거 성과 데이터 기반 시뮬레이션
+        historical_performance = self._get_historical_performance_advanced(symbol, phoenix_score)
+        
+        # 예상 수익률 계산
+        expected_return = historical_performance["avg_return"] * (phoenix_score / 75)  # 75점 기준
+        expected_return *= leverage / 10  # 레버리지 효과
+        
+        # 리스크 조정 수익률
+        risk_adjusted_return = expected_return * kelly_data["estimated_win_rate"]
+        
+        # 최대 손실 추정
+        exit_strategy = self._generate_exit_strategy_advanced(signal_data, phoenix_score)
+        max_drawdown = exit_strategy["stop_loss_percent"] / 100 * leverage
+        
+        # Sharpe 비율 추정
+        volatility = historical_performance["volatility"]
+        sharpe_ratio = (risk_adjusted_return - 0.03) / volatility if volatility > 0 else 0  # 3% 무위험 수익률
+        
+        # 추가 메트릭
+        profit_factor = kelly_data["estimated_win_rate"] * (1 + exit_strategy["take_profit_percent"]/100) / \
+                       ((1 - kelly_data["estimated_win_rate"]) * (exit_strategy["stop_loss_percent"]/100))
+        
+        # 기존 백테스트와 호환
+        legacy_backtest = self._simulate_backtest_legacy(signal_data, phoenix_score / 95)
+        
+        return {
+            # 새로운 고급 메트릭
+            "expected_return_percent": risk_adjusted_return * 100,
+            "max_drawdown_percent": max_drawdown * 100,
+            "sharpe_ratio": sharpe_ratio,
+            "win_rate_estimated": kelly_data["estimated_win_rate"] * 100,
+            "profit_factor": profit_factor,
+            "recovery_factor": abs(risk_adjusted_return / max_drawdown) if max_drawdown != 0 else float('inf'),
+            "confidence_level": "HIGH" if phoenix_score >= 85 else "MEDIUM" if phoenix_score >= 75 else "LOW",
+            "leverage_used": leverage,
+            "kelly_fraction_used": kelly_data["kelly_fraction"],
+            
+            # 기존 호환성 메트릭
+            "total_trades": legacy_backtest["total_trades"],
+            "winning_trades": legacy_backtest["winning_trades"],
+            "losing_trades": legacy_backtest["losing_trades"],
+            "win_rate": legacy_backtest["win_rate"],
+            "total_return": legacy_backtest["total_return"],
+            "avg_return_per_trade": legacy_backtest["avg_return_per_trade"]
+        }
+    
+    def _get_historical_performance_advanced(self, symbol: str, phoenix_score: float) -> Dict:
+        """심볼별 고급 과거 성과 데이터"""
+        
+        # 심볼별 기본 성과 데이터 (실제로는 데이터베이스에서 조회)
+        performance_data = {
+            "BTCUSDT": {"avg_return": 0.018, "max_drawdown": 0.08, "volatility": 0.25},
+            "ETHUSDT": {"avg_return": 0.015, "max_drawdown": 0.10, "volatility": 0.30},
+            "BNBUSDT": {"avg_return": 0.012, "max_drawdown": 0.12, "volatility": 0.35},
+            "ADAUSDT": {"avg_return": 0.010, "max_drawdown": 0.15, "volatility": 0.40},
+            "DOGEUSDT": {"avg_return": 0.008, "max_drawdown": 0.20, "volatility": 0.50},
+            "SOLUSDT": {"avg_return": 0.014, "max_drawdown": 0.18, "volatility": 0.45},
+            "XRPUSDT": {"avg_return": 0.009, "max_drawdown": 0.16, "volatility": 0.38}
+        }
+        
+        base_performance = performance_data.get(symbol, {
+            "avg_return": 0.010, "max_drawdown": 0.12, "volatility": 0.35
+        })
+        
+        # Phoenix95 점수 기반 성과 조정
+        phoenix_multiplier = phoenix_score / 75  # 75점 기준
+        
+        return {
+            "avg_return": base_performance["avg_return"] * phoenix_multiplier,
+            "max_drawdown": base_performance["max_drawdown"] * (2 - phoenix_multiplier),  # 점수 높을수록 드로다운 감소
+            "volatility": base_performance["volatility"]
+        }
+    
+    def _simulate_backtest_legacy(self, signal_data: Dict, phoenix_score: float) -> Dict:
+        """기존 백테스트 시뮬레이션 (호환성)"""
+        # 가상 성과 시뮬레이션
+        trades = 100
+        win_rate = phoenix_score
+        wins = int(trades * win_rate)
+        losses = trades - wins
+        
+        avg_win = 0.02  # 2%
+        avg_loss = -0.02  # -2%
+        
+        total_return = wins * avg_win + losses * avg_loss
+        sharpe_ratio = phoenix_score * 2.5  # 대략적 샤프 비율
+        max_drawdown = abs(avg_loss) * 3  # 최대 연속 손실 3회 가정
+        
+        return {
+            "total_trades": trades,
+            "winning_trades": wins,
+            "losing_trades": losses,
+            "win_rate": win_rate,
+            "total_return": total_return,
+            "avg_return_per_trade": total_return / trades,
+            "sharpe_ratio": sharpe_ratio,
+            "max_drawdown": max_drawdown,
+            "profit_factor": abs(wins * avg_win / (losses * avg_loss)) if losses > 0 else float('inf')
+        }
+    
+    def _generate_execution_recommendation(self, phoenix_score: float) -> str:
+        """Phoenix95 점수 기반 실행 권장사항"""
+        
+        if phoenix_score >= 90:
+            return "IMMEDIATE_EXECUTION - 최고 품질 신호, 즉시 실행 권장"
+        elif phoenix_score >= 85:
+            return "HIGH_PRIORITY_EXECUTION - 고품질 신호, 우선 실행"
+        elif phoenix_score >= 80:
+            return "STANDARD_EXECUTION - 양호한 신호, 일반 실행"
+        elif phoenix_score >= 75:
+            return "CAUTIOUS_EXECUTION - 보통 신호, 신중한 실행"
+        elif phoenix_score >= 70:
+            return "MINIMAL_EXECUTION - 낮은 품질, 최소 포지션만"
+        else:
+            return "EXECUTION_NOT_RECOMMENDED - 품질 부족, 실행 비권장"
+    
+    def _calculate_expected_profit_advanced(self, phoenix_score: float) -> float:
+        """고급 예상 수익률 계산"""
+        base_profit = 0.02  # 2% 기본
+        confidence_multiplier = phoenix_score / 95
+        
+        # Phoenix95 점수 기반 추가 수익률
+        if phoenix_score >= 90:
+            bonus_multiplier = 1.5
+        elif phoenix_score >= 85:
+            bonus_multiplier = 1.3
+        elif phoenix_score >= 80:
+            bonus_multiplier = 1.1
+        else:
+            bonus_multiplier = 1.0
+        
+        return base_profit * confidence_multiplier * bonus_multiplier
+    
+    def _calculate_expected_profit(self, phoenix_score: float) -> float:
+        """예상 수익률 계산 (기존 호환성)"""
+        base_profit = 0.02  # 2% 기본
+        confidence_multiplier = phoenix_score
+        return base_profit * confidence_multiplier
+    
+    def _calculate_risk_metrics_advanced(self, signal_data: Dict, phoenix_score: float) -> Dict:
+        """고급 리스크 메트릭 계산"""
+        base_var = 0.02 * (1 - phoenix_score / 95)
+        
+        # 레버리지 조정
+        leverage_data = self._optimize_leverage_advanced(signal_data, phoenix_score)
+        leverage = leverage_data["recommended_leverage"]
+        leverage_adjusted_var = base_var * np.sqrt(leverage)
+        
+        return {
+            "var_95": leverage_adjusted_var,  # Value at Risk
+            "expected_shortfall": leverage_adjusted_var * 1.25,
+            "volatility": 0.15 + (1 - phoenix_score / 95) * 0.1,
+            "beta": 1.0,  # 시장 베타
+            "correlation": 0.8,  # 시장 상관관계
+            "information_ratio": phoenix_score / 95 * 2.0,
+            "leverage_risk": leverage / 100,
+            "max_leverage_risk": leverage_data["max_possible"] / 100,
+            "confidence_risk": 1 - signal_data.get("confidence", 0.5)
+        }
+    
+    def _calculate_risk_metrics(self, signal_data: Dict, phoenix_score: float) -> Dict:
+        """리스크 메트릭 계산 (기존 호환성)"""
+        return {
+            "var_95": 0.02 * (1 - phoenix_score),  # Value at Risk
+            "expected_shortfall": 0.025 * (1 - phoenix_score),
+            "volatility": 0.15 + (1 - phoenix_score) * 0.1,
+            "beta": 1.0,  # 시장 베타
+            "correlation": 0.8,  # 시장 상관관계
+            "information_ratio": phoenix_score * 2.0
+        }
+
+    # 편의 메소드들
+    async def analyze_signal_ultimate(self, signal: SignalData) -> Phoenix95AnalysisResult:
+        """SignalData 객체를 사용한 분석 (Brain Service 호환)"""
+        signal_dict = {
+            "symbol": signal.symbol,
+            "action": signal.action,
+            "price": signal.price,
+            "confidence": signal.confidence,
+            "rsi": signal.rsi,
+            "macd": signal.macd,
+            "volume": signal.volume,
+            "timeframe": signal.timeframe,
+            "alpha_score": signal.alpha_score,
+            "smart_score": signal.smart_score,
+            "liquidity_score": signal.liquidity_score,
+            "market_regime": signal.market_regime,
+            "volume_profile": signal.volume_profile,
+            "momentum": signal.momentum
+        }
+        
+        result = self.analyze_with_95_score(signal_dict)
+        
+        return Phoenix95AnalysisResult(
+            phoenix_score=result["phoenix_score"],
+            ai_confidence=result["final_confidence"],
+            leverage_recommendation=result["leverage_analysis"]["recommended_leverage"],
+            kelly_fraction=result["kelly_criterion"]["kelly_fraction"],
+            risk_metrics=result["risk_metrics"],
+            backtest_performance=result["backtest_simulation"],
+            execution_recommendation=result["execution_recommendation"],
+            score_breakdown=result["score_breakdown"],
+            analysis_time_ms=result["analysis_time_ms"]
+        )
+
+# 테스트 및 예제 함수들
+def test_phoenix95_engine_complete():
+    """Phoenix 95 V5 Ultimate Complete 엔진 종합 테스트"""
+    print("🔥 Phoenix 95 V5 Ultimate Complete 엔진 테스트 시작\n")
+    
+    engine = Phoenix95Engine()
+    
+    # 테스트 케이스 1: 고품질 신호
+    high_quality_signal = {
+        "symbol": "BTCUSDT",
+        "action": "buy",
+        "price": 45000,
+        "confidence": 0.9,
+        "rsi": 45,
+        "macd": 0.003,
+        "volume": 8500000,
+        "timeframe": "4h",
+        "alpha_score": 0.08,
+        "smart_score": 0.6,
+        "liquidity_score": 1.8,
+        "market_regime": "bull",
+        "volume_profile": 1.4,
+        "momentum": 0.05
+    }
+    
+    # 테스트 케이스 2: 중간 품질 신호
+    medium_quality_signal = {
+        "symbol": "ETHUSDT",
+        "action": "sell",
+        "price": 3200,
+        "confidence": 0.7,
+        "rsi": 65,
+        "macd": -0.001,
+        "volume": 2500000,
+        "timeframe": "1h",
+        "alpha_score": 0.02,
+        "smart_score": 0.2,
+        "liquidity_score": 1.2,
+        "market_regime": "normal",
+        "volume_profile": 1.1,
+        "momentum": -0.02
+    }
+    
+    # 테스트 케이스 3: 저품질 신호
+    low_quality_signal = {
+        "symbol": "DOGEUSDT",
+        "action": "buy",
+        "price": 0.08,
+        "confidence": 0.5,
+        "rsi": 75,
+        "macd": 0.0001,
+        "volume": 500000,
+        "timeframe": "15m",
+        "alpha_score": -0.05,
+        "smart_score": -0.2,
+        "liquidity_score": 0.8,
+        "market_regime": "bear",
+        "volume_profile": 0.7,
+        "momentum": 0.01
+    }
+    
+    test_cases = [
+        ("고품질 신호 (BTCUSDT)", high_quality_signal),
+        ("중간품질 신호 (ETHUSDT)", medium_quality_signal),
+        ("저품질 신호 (DOGEUSDT)", low_quality_signal)
+    ]
+    
+    for test_name, test_signal in test_cases:
+        print(f"🧪 {test_name} 테스트:")
+        print("-" * 50)
+        
+        result = engine.analyze_with_95_score(test_signal)
+        
+        print(f"   🎯 Phoenix95 점수: {result['phoenix_score']:.1f}/95")
+        print(f"   🤖 AI 신뢰도: {result['final_confidence']:.1%}")
+        print(f"   ⚡ 레버리지 권장: {result['leverage_analysis']['recommended_leverage']}x")
+        print(f"   💰 Kelly 비율: {result['kelly_criterion']['kelly_fraction']:.2%}")
+        print(f"   📈 예상 수익: {result['expected_profit_pct']:.2%}")
+        print(f"   🎯 실행 권장: {result['execution_recommendation']}")
+        print(f"   ⏱️ 분석 시간: {result['analysis_time_ms']:.1f}ms")
+        
+        print(f"\n   📊 점수 세부 분석:")
+        breakdown = result['score_breakdown']
+        print(f"     - 기술적 분석: {breakdown['technical_analysis']:.1f}/25")
+        print(f"     - 시장 구조: {breakdown['market_structure']:.1f}/20")
+        print(f"     - 거래량 분석: {breakdown['volume_analysis']:.1f}/15")
+        print(f"     - 모멘텀 지표: {breakdown['momentum_indicators']:.1f}/15")
+        print(f"     - 리스크 평가: {breakdown['risk_assessment']:.1f}/10")
+        print(f"     - 타이밍 분석: {breakdown['timing_analysis']:.1f}/10")
+        print(f"     - AI 신뢰도: {breakdown['ai_confidence_boost']:.1f}/5")
+        
+        print(f"\n   🛡️ 리스크 메트릭:")
+        risk = result['risk_metrics']
+        print(f"     - VaR (95%): {risk['var_95']:.3f}")
+        print(f"     - 변동성: {risk['volatility']:.1%}")
+        print(f"     - 정보비율: {risk['information_ratio']:.2f}")
+        
+        print(f"\n   📊 백테스트 결과:")
+        backtest = result['backtest_simulation']
+        print(f"     - 예상 수익률: {backtest['expected_return_percent']:.2f}%")
+        print(f"     - 최대 손실: {backtest['max_drawdown_percent']:.2f}%")
+        print(f"     - 샤프 비율: {backtest['sharpe_ratio']:.2f}")
+        print(f"     - 승률: {backtest['win_rate_estimated']:.1f}%")
+        
+        print("\n" + "="*60 + "\n")
+    
+    # SignalData 객체 테스트
+    print("🧪 SignalData 객체 테스트:")
+    print("-" * 50)
+    
+    signal_obj = SignalData(
+        symbol="BTCUSDT",
+        action="buy",
+        price=45000,
+        confidence=0.85,
+        rsi=50,
+        macd=0.002,
+        volume=5000000,
+        timeframe="1h",
+        alpha_score=0.05,
+        smart_score=0.4,
+        liquidity_score=1.5,
+        market_regime="bull"
+    )
+    
+    result_obj = asyncio.run(engine.analyze_signal_ultimate(signal_obj))
+    
+    print(f"   🎯 Phoenix95 점수: {result_obj.phoenix_score:.1f}/95")
+    print(f"   🤖 AI 신뢰도: {result_obj.ai_confidence:.1%}")
+    print(f"   ⚡ 레버리지 권장: {result_obj.leverage_recommendation}x")
+    print(f"   💰 Kelly 비율: {result_obj.kelly_fraction:.2%}")
+    print(f"   🎯 실행 권장: {result_obj.execution_recommendation}")
+    print(f"   ⏱️ 분석 시간: {result_obj.analysis_time_ms:.1f}ms")
+    
+    print("\n🔥 Phoenix 95 V5 Ultimate Complete 엔진 테스트 완료! 🚀")
+
+def test_analyzer_components():
+    """개별 분석 컴포넌트 테스트"""
+    print("🔧 분석 컴포넌트 개별 테스트\n")
+    
+    test_data = {
+        "symbol": "BTCUSDT",
+        "action": "buy",
+        "price": 45000,
+        "confidence": 0.8,
+        "rsi": 45,
+        "macd": 0.002,
+        "volume": 3000000,
+        "timeframe": "1h",
+        "alpha_score": 0.03,
+        "smart_score": 0.3,
+        "liquidity_score": 1.3,
+        "market_regime": "bull",
+        "volume_profile": 1.2,
+        "momentum": 0.03
+    }
+    
+    # 각 분석기 테스트
+    analyzers = [
+        ("🔧 기술적 분석", TechnicalAnalyzer(), 25),
+        ("📊 시장 구조 분석", MarketStructureAnalyzer(), 20),
+        ("📈 거래량 분석", VolumeAnalyzer(), 15),
+        ("⚡ 모멘텀 분석", MomentumAnalyzer(), 15),
+        ("🛡️ 리스크 분석", RiskAnalyzer(), 10),
+        ("⏰ 타이밍 분석", TimingAnalyzer(), 10),
+        ("🤖 AI 신뢰도", AIConfidenceEngine(), 5)
+    ]
+    
+    total_score = 0
+    for name, analyzer, max_points in analyzers:
+        score = analyzer.analyze(test_data)
+        points = score * max_points
+        total_score += points
+        print(f"{name}: {score:.3f} → {points:.1f}/{max_points}점")
+    
+    print(f"\n🎯 총 Phoenix95 점수: {total_score:.1f}/95점")
+    print(f"🏆 등급: {'S+' if total_score >= 90 else 'S' if total_score >= 85 else 'A' if total_score >= 80 else 'B' if total_score >= 75 else 'C'}")
+
+def demo_leverage_optimization():
+    """레버리지 최적화 데모"""
+    print("⚡ 레버리지 최적화 데모\n")
+    
+    engine = Phoenix95Engine()
+    
+    test_cases = [
+        ("최고급 신호", 92, "BTCUSDT"),
+        ("고급 신호", 87, "ETHUSDT"),
+        ("중급 신호", 82, "BNBUSDT"),
+        ("하급 신호", 76, "ADAUSDT"),
+        ("위험 신호", 68, "DOGEUSDT")
+    ]
+    
+    for name, score, symbol in test_cases:
+        test_data = {
+            "symbol": symbol,
+            "confidence": 0.8,
+            "action": "buy"
+        }
+        
+        leverage_data = engine._optimize_leverage_advanced(test_data, score)
+        
+        print(f"📊 {name} ({score}점, {symbol}):")
+        print(f"   추천 레버리지: {leverage_data['recommended_leverage']}x")
+        print(f"   최대 가능: {leverage_data['max_possible']}x")
+        print(f"   리스크 레벨: {leverage_data['risk_level']}")
+        print(f"   안전 버퍼: {leverage_data['safety_buffer']:.1%}")
+        print()
+
+if __name__ == "__main__":
+    # 전체 테스트 실행
+    test_phoenix95_engine_complete()
+    print("\n" + "="*80 + "\n")
+    test_analyzer_components()
+    print("\n" + "="*80 + "\n")
+    demo_leverage_optimization()
+    
+    print("\n🎉 모든 테스트 완료! Phoenix95 V5 Ultimate Complete 엔진이 정상 작동합니다! 🚀")

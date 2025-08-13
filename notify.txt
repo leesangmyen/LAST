@@ -1,0 +1,3109 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+🚀 Phoenix 95 V4 Ultimate - NOTIFY 서비스 (알림 허브) - 통합 개선 버전
+================================================================================
+📱 포트: 8103
+🎯 역할: 텔레그램 알림, 실시간 대시보드, 성능 모니터링, 알림 통합 관리
+⚡ 기능: 
+  - Phoenix95 기반 스마트 우선순위 알림
+  - 서비스별 전용 알림 API (Brain, Risk, Execute)
+  - 전체 파이프라인 모니터링 및 시각화
+  - 텔레그램 실시간 알림 (거래, 리스크, 시스템)
+  - 웹 대시보드 (실시간 차트, 포지션 모니터링)
+  - 성능 메트릭 수집/분석 (uvloop 최적화)
+  - 알림 큐 관리 및 배치 전송
+  - 고가용성 알림 시스템
+================================================================================
+"""
+
+import asyncio
+import aiohttp
+import json
+import time
+import logging
+import os
+import sys
+import uuid
+import hashlib
+import psutil
+from datetime import datetime, timedelta
+from typing import Dict, List, Optional, Any
+from dataclasses import dataclass, asdict, field
+from collections import deque
+import numpy as np
+import pandas as pd
+import traceback
+import threading
+from pathlib import Path
+
+# 성능 최적화 - uvloop 적용
+try:
+    import uvloop
+    UVLOOP_AVAILABLE = True
+    logging.info("⚡ uvloop 로드 성공 - 성능 최적화 활성화")
+except ImportError:
+    UVLOOP_AVAILABLE = False
+    logging.warning("⚡ uvloop 없음 - 기본 이벤트 루프 사용")
+
+# FastAPI 및 웹 관련
+from fastapi import FastAPI, HTTPException, Request, BackgroundTasks, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+from pydantic import BaseModel, Field
+import uvicorn
+
+# 차트 및 시각화 (선택적 import)
+CHART_AVAILABLE = False
+try:
+    import matplotlib
+    matplotlib.use('Agg')  # GUI 없는 환경
+    import matplotlib.pyplot as plt
+    import matplotlib.dates as mdates
+    from io import BytesIO
+    import base64
+    CHART_AVAILABLE = True
+    logging.info("📈 차트 라이브러리 로드 성공")
+except ImportError:
+    logging.warning("📈 matplotlib 없음 - 차트 기능 비활성화")
+
+# Redis (선택적)
+REDIS_AVAILABLE = False
+try: 
+    import aioredis
+    REDIS_AVAILABLE = True
+    logging.info("💾 Redis 라이브러리 로드 성공")
+except ImportError:
+    logging.warning("💾 aioredis 없음 - Redis 기능 비활성화")
+
+# PostgreSQL (선택적)
+POSTGRES_AVAILABLE = False
+try:
+    import asyncpg
+    POSTGRES_AVAILABLE = True
+    logging.info("🗄️ PostgreSQL 라이브러리 로드 성공")
+except ImportError:
+    logging.warning("🗄️ asyncpg 없음 - PostgreSQL 기능 비활성화")
+
+os.environ['PYTHONIOENCODING'] = 'utf-8'
+if hasattr(sys.stdout, 'reconfigure'):
+    sys.stdout.reconfigure(encoding='utf-8', errors='ignore')
+print("[Phoenix95] NOTIFY Service - 인코딩 설정 완료")
+
+import logging
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    handlers=[logging.StreamHandler(sys.stdout)],
+    force=True
+)
+print("[Phoenix95] NOTIFY Service - logging 재설정 완료")
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#                          🎯 V4 통합 시스템 설정  
+# ═══════════════════════════════════════════════════════════════════════════════
+
+@dataclass
+class IntegratedServiceConfig:
+    """Phoenix 95 V4 통합 시스템 설정"""
+    
+    # 📱 텔레그램 설정 (환경 변수에서 로드)
+    TELEGRAM = {
+        "bot_token": os.environ.get("TELEGRAM_BOT_TOKEN", ""),
+        "chat_id": os.environ.get("TELEGRAM_CHAT_ID", ""),
+        "enabled": bool(os.environ.get("TELEGRAM_BOT_TOKEN")) and bool(os.environ.get("TELEGRAM_CHAT_ID")),
+        "rate_limit": 30,  # 초당 30개
+        "retry_attempts": 3,
+        "timeout": 10,
+        "message_queue_size": 1000,
+        "batch_size": 5,  # 5개씩 배치 전송
+        "batch_interval": 2  # 2초마다 배치 전송
+    }
+
+    # 🌐 대시보드 설정
+    DASHBOARD = {
+        "host": "0.0.0.0",
+        "port": 8103,
+        "title": "Phoenix 95 V4 Ultimate - 통합 알림 허브",
+        "refresh_interval": 3,  # 3초마다 새로고침
+        "theme": "dark",
+        "enable_charts": CHART_AVAILABLE,
+        "enable_websocket": True,
+        "max_data_points": 1000,
+        "chart_history_hours": 24
+    }
+    
+    # 🔗 서비스 연동 설정
+    SERVICES = {
+        "webhook_server": {
+            "url": "http://localhost:8099",
+            "health_endpoint": "/health",
+            "enabled": True
+        },
+        "brain_service": {
+            "url": "http://localhost:8100", 
+            "health_endpoint": "/health",
+            "phoenix95_enabled": True,
+            "enabled": True
+        },
+        "risk_service": {
+            "url": "http://localhost:8101",
+            "health_endpoint": "/health", 
+            "kelly_enabled": True,
+            "enabled": True
+        },
+        "execute_service": {
+            "url": "http://localhost:8102",
+            "health_endpoint": "/health",
+            "enabled": True
+        },
+        "notify_service": {
+            "url": "http://localhost:8103",
+            "health_endpoint": "/health",
+            "enabled": True
+        }
+    }
+    
+    # 📊 모니터링 설정
+    MONITORING = {
+        "metrics_interval": 5,
+        "alert_cooldown": 300,
+        "pipeline_check_interval": 30,
+        "data_flow_timeout": 300,  # 5분
+        "performance_thresholds": {
+            "cpu_percent": 80,
+            "memory_percent": 85,
+            "disk_percent": 90,
+            "response_time_ms": 2000,
+            "error_rate_percent": 5,
+            "queue_size": 500
+        },
+        "health_check_interval": 30,
+        "auto_restart": True,
+        "backup_interval": 3600
+    }
+    
+    # 🎯 Phoenix95 스마트 우선순위 설정
+    SMART_PRIORITY = {
+        "phoenix95_thresholds": {
+            95: "CRITICAL",
+            90: "CRITICAL", 
+            85: "HIGH",
+            75: "MEDIUM",
+            0: "LOW"
+        },
+        "confidence_thresholds": {
+            0.95: "CRITICAL",
+            0.85: "HIGH",
+            0.75: "MEDIUM", 
+            0.0: "LOW"
+        },
+        "immediate_send_types": [
+            "trade_execution", 
+            "liquidation_warning", 
+            "risk_alert",
+            "system_critical"
+        ],
+        "batch_optimization": {
+            "HIGH": {"size": 3, "interval": 0.5},
+            "MEDIUM": {"size": 5, "interval": 2.0},
+            "LOW": {"size": 10, "interval": 5.0}
+        }
+    }
+    
+    # 🔄 큐 및 메시지 처리
+    MESSAGE_PROCESSING = {
+        "queue_size": 5000,
+        "worker_count": 3,
+        "batch_processing": True,
+        "priority_levels": ["CRITICAL", "HIGH", "MEDIUM", "LOW"],
+        "message_ttl": 3600,
+        "dead_letter_queue": True,
+        "retry_policy": {
+            "max_retries": 5,
+            "backoff_factor": 2,
+            "initial_delay": 1
+        }
+    }
+    
+    # 📈 알림 설정
+    ALERTS = {
+        "trade_execution": True,
+        "position_updates": True, 
+        "risk_warnings": True,
+        "system_errors": True,
+        "performance_alerts": True,
+        "daily_summary": True,
+        "liquidation_warnings": True,
+        "profit_loss_updates": True,
+        "market_alerts": True,
+        "pipeline_alerts": True,
+        "phoenix95_alerts": True
+    }
+    
+    # 💾 데이터 저장 설정
+    DATA_STORAGE = {
+        "redis_url": "redis://localhost:6379/1" if REDIS_AVAILABLE else None,
+        "postgres_url": "postgresql://postgres:password@localhost:5432/phoenix95_v4" if POSTGRES_AVAILABLE else None,
+        "backup_path": "C:/phoenix95_v4_ultimate/backups",
+        "log_path": "C:/phoenix95_v4_ultimate/logs",
+        "retention_days": 30,
+        "compression": True
+    }
+
+# 전역 설정 인스턴스
+config = IntegratedServiceConfig()
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#                          🎯 Phoenix95 스마트 우선순위 관리자
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class SmartPriorityManager:
+    """Phoenix95 분석 결과 기반 스마트 우선순위 관리자"""
+    
+    def __init__(self):
+        self.priority_rules = config.SMART_PRIORITY
+        
+        # 우선순위별 통계
+        self.priority_stats = {
+            "CRITICAL": {"count": 0, "avg_phoenix_score": 0.0},
+            "HIGH": {"count": 0, "avg_phoenix_score": 0.0},
+            "MEDIUM": {"count": 0, "avg_phoenix_score": 0.0},
+            "LOW": {"count": 0, "avg_phoenix_score": 0.0}
+        }
+        
+        logging.info("🎯 Phoenix95 스마트 우선순위 관리자 초기화 완료")
+    
+    def calculate_smart_priority(self, notification_data: Dict) -> str:
+        """Phoenix95 기반 스마트 우선순위 계산"""
+        
+        phoenix_score = notification_data.get("phoenix95_score", 0)
+        confidence = notification_data.get("confidence", 0.0)
+        risk_level = notification_data.get("risk_level", "MEDIUM")
+        
+        priorities = []
+        
+        # Phoenix95 점수 평가
+        for min_score, priority in sorted(self.priority_rules["phoenix95_thresholds"].items(), reverse=True):
+            if phoenix_score >= min_score:
+                priorities.append(priority)
+                break
+        
+        # 신뢰도 평가
+        for min_confidence, priority in sorted(self.priority_rules["confidence_thresholds"].items(), reverse=True):
+            if confidence >= min_confidence:
+                priorities.append(priority)
+                break
+        
+        # 리스크 레벨 직접 매핑
+        risk_priority_map = {"CRITICAL": "CRITICAL", "HIGH": "HIGH", "MEDIUM": "MEDIUM", "LOW": "LOW"}
+        priorities.append(risk_priority_map.get(risk_level, "MEDIUM"))
+        
+        # 최고 우선순위 선택
+        priority_order = ["CRITICAL", "HIGH", "MEDIUM", "LOW"]
+        final_priority = "MEDIUM"
+        
+        for priority in priority_order:
+            if priority in priorities:
+                final_priority = priority
+                break
+        
+        # 통계 업데이트
+        self._update_priority_stats(final_priority, phoenix_score)
+        
+        return final_priority
+    
+    def should_send_immediate(self, priority: str, notification_type: str) -> bool:
+        """즉시 전송 여부 판단"""
+        
+        # CRITICAL은 항상 즉시 전송
+        if priority == "CRITICAL":
+            return True
+        
+        # HIGH 우선순위 중 특정 타입은 즉시 전송
+        if priority == "HIGH" and notification_type in self.priority_rules["immediate_send_types"]:
+            return True
+        
+        return False
+    
+    def get_batch_config(self, priority: str) -> Dict:
+        """우선순위별 배치 설정 조회"""
+        return self.priority_rules["batch_optimization"].get(priority, {"size": 5, "interval": 2.0})
+    
+    def _update_priority_stats(self, priority: str, phoenix_score: float):
+        """우선순위 통계 업데이트"""
+        if priority in self.priority_stats:
+            stats = self.priority_stats[priority]
+            current_count = stats["count"]
+            current_avg = stats["avg_phoenix_score"]
+            
+            stats["count"] = current_count + 1
+            stats["avg_phoenix_score"] = ((current_avg * current_count) + phoenix_score) / (current_count + 1)
+    
+    def get_priority_statistics(self) -> Dict:
+        """우선순위 통계 조회"""
+        return self.priority_stats.copy()
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#                          🔄 전체 파이프라인 모니터링 시스템
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class EnhancedTelegramNotificationManager:
+    """Phoenix95 기반 향상된 텔레그램 알림 관리자"""
+    
+    def __init__(self):
+        self.config = config.TELEGRAM
+        self.bot_token = self.config["bot_token"]
+        self.chat_id = self.config["chat_id"]
+        
+        self.smart_priority = SmartPriorityManager()
+        
+        self.message_queues = {
+            "CRITICAL": asyncio.Queue(maxsize=100),
+            "HIGH": asyncio.Queue(maxsize=200),
+            "MEDIUM": asyncio.Queue(maxsize=500),
+            "LOW": asyncio.Queue(maxsize=1000)
+        }
+        
+        self.batch_queues = {
+            "HIGH": deque(maxlen=50),
+            "MEDIUM": deque(maxlen=100),
+            "LOW": deque(maxlen=200)
+        }
+        
+        self.stats = {
+            "total_sent": 0, "successful_sent": 0, "failed_sent": 0,
+            "rate_limited": 0, "queue_overflow": 0, "last_sent_time": 0,
+            "avg_response_time": 0.0, "smart_priority_used": 0,
+            "immediate_sent": 0, "batch_sent": 0
+        }
+        
+        self.rate_limiter = asyncio.Semaphore(self.config["rate_limit"])
+        self.last_sent_times = deque(maxlen=self.config["rate_limit"])
+        self.templates = self._load_enhanced_message_templates()
+        self.alert_cooldowns = {}
+        logging.info(f"📱 향상된 텔레그램 알림 관리자 초기화 완료")
+    
+    def _load_enhanced_message_templates(self) -> Dict[str, str]:
+        """향상된 메시지 템플릿"""
+        return {
+             "performance_alert": """
+⚠️ <b>시스템 성능 경고 ({severity})</b>
+
+📊 <b>성능 지표: {metric}</b>
+• 현재 값: <b>{current_value}</b>
+• 임계값: {threshold}
+
+📉 <b>영향:</b> {impact_description}
+🔧 <b>권장 조치:</b> {recommended_actions}
+
+⏰ {timestamp}
+""",
+            "phoenix95_brain_analysis": """
+🧠 <b>Phoenix95 AI 분석 완료</b>
+
+📊 <b>분석 결과</b>
+• 심볼: <code>{symbol}</code>
+• 액션: <b>{action}</b>
+• Phoenix95 점수: <b>{phoenix_score}/95</b>
+• AI 신뢰도: <b>{confidence:.1%}</b>
+
+⚡ <b>추천 설정</b>
+• 최적 레버리지: <b>{recommended_leverage}x</b>
+• Kelly 비율: <b>{kelly_fraction:.1%}</b>
+• 포지션 크기: <code>${position_size:,.2f}</code>
+
+🎯 <b>백테스트 예상</b>
+• 예상 수익률: <b>{expected_return}</b>
+• 리스크 메트릭: VaR {var_value}
+
+📈 <b>다음 단계:</b> Risk Service 검토 → 거래 실행
+
+⏰ {timestamp}
+""",
+            "risk_service_decision": """
+{approval_icon} <b>리스크 {decision} - {result}</b>
+
+📊 <b>신호 정보</b>
+• 심볼: <code>{symbol}</code>
+• 액션: <b>{action}</b>
+• Phoenix95 점수: <b>{phoenix_score}/95</b>
+
+{decision_content}
+
+🛡️ <b>리스크 점수: {risk_score:.1%}</b>
+
+⏰ {timestamp}
+""",
+            "trade_execution_result": """
+{status_icon} <b>거래 {status}</b>
+
+🚀 <b>실행 정보</b>
+• 심볼: <code>{symbol}</code>
+• 액션: <b>{action}</b>
+• 진입가: <code>${entry_price:,.2f}</code>
+• 레버리지: <b>{leverage}x ISOLATED</b>
+
+{execution_content}
+
+⚡ <b>실행 시간: {execution_time:.0f}ms</b>
+
+⏰ {timestamp}
+""",
+            "pipeline_status": """
+🔄 <b>파이프라인 상태 업데이트</b>
+
+📊 <b>서비스 상태:</b>
+{service_status}
+
+📈 <b>데이터 흐름:</b>
+{data_flow_status}
+
+💻 <b>시스템 성능:</b>
+• CPU: {cpu_percent:.1f}%
+• 메모리: {memory_percent:.1f}%
+• 처리 신호: {signals_processed}개
+• 성공률: {success_rate:.1f}%
+
+⏰ {timestamp}
+""",
+            "smart_priority_summary": """
+📊 <b>스마트 우선순위 요약</b>
+
+🎯 <b>우선순위별 통계:</b>
+• CRITICAL: {critical_count}개 (평균 {critical_avg:.1f}점)
+• HIGH: {high_count}개 (평균 {high_avg:.1f}점)  
+• MEDIUM: {medium_count}개 (평균 {medium_avg:.1f}점)
+• LOW: {low_count}개 (평균 {low_avg:.1f}점)
+
+⚡ <b>전송 방식:</b>
+• 즉시 전송: {immediate_sent}개
+• 배치 전송: {batch_sent}개
+
+📈 <b>성능:</b>
+• 평균 응답시간: {avg_response_time:.0f}ms
+• 성공률: {success_rate:.1f}%
+
+⏰ {timestamp}
+""",
+            "trade_execution": """
+⚡ <b>Phoenix95 - 거래 실행</b>
+
+📊 <b>거래 정보</b>
+• 심볼: <code>{symbol}</code>
+• 액션: <b>{action}</b>
+• 가격: <code>{price}</code>
+• 레버리지: <b>{leverage}x ISOLATED</b>
+
+💰 <b>포지션 정보</b>
+• 포지션 크기: <code>{position_size}</code>
+• 필요 마진: <code>{margin}</code>
+• 청산가: <code>{liquidation_price}</code>
+
+🎯 <b>Phoenix95 분석</b>
+• 점수: <b>{confidence:.1%}</b>
+• 리스크: <b>{risk_level}</b>
+• 실행 시간: <code>{execution_time:.0f}ms</code>
+
+📈 <b>손익 설정</b>
+• 익절가: <code>{take_profit}</code> (+2%)
+• 손절가: <code>{stop_loss}</code> (-2%)
+
+⏰ {timestamp}
+""",
+            "liquidation_warning": """
+🆘 <b>청산 위험 경고</b>
+
+📊 <b>{symbol}</b> {action} {leverage}x
+💰 현재가: <code>{current_price}</code>
+🚨 청산가: <code>{liquidation_price}</code>
+
+⚠️ <b>위험도: {risk_level}</b>
+📏 청산까지: <b>{distance_percent:.2f}%</b>
+💔 예상 손실: <b>{estimated_loss}</b>
+
+🛡️ <b>권장 조치:</b>
+• 즉시 포지션 검토
+• 추가 마진 고려
+• 손절선 조정 검토
+
+⏰ {timestamp}
+"""
+        }
+    
+    async def start_enhanced_processing(self):
+        logging.info("📱 향상된 메시지 처리 시작")
+        workers = []
+        for priority in config.MESSAGE_PROCESSING["priority_levels"]:
+            for i in range(config.MESSAGE_PROCESSING["worker_count"]):
+                worker = asyncio.create_task(self._priority_worker(priority, f"{priority}_WORKER_{i+1}"))
+                workers.append(worker)
+        workers.append(asyncio.create_task(self._optimized_batch_processor()))
+        workers.append(asyncio.create_task(self._immediate_send_processor()))
+        logging.info(f"📱 {len(workers)}개 향상된 처리 워커 시작")
+        return workers
+    
+    async def _priority_worker(self, priority: str, worker_name: str):
+        queue = self.message_queues[priority]
+        while True:
+            try:
+                timeout = {"CRITICAL": 0.1, "HIGH": 0.5, "MEDIUM": 1.0, "LOW": 2.0}[priority]
+                try:
+                    message_data = await asyncio.wait_for(queue.get(), timeout=timeout)
+                    success = await self._send_telegram_message(
+                        message_data["text"],
+                        message_data.get("parse_mode", "HTML"),
+                        message_data.get("disable_preview", True)
+                    )
+                    if success: self.stats["successful_sent"] += 1
+                    else: self.stats["failed_sent"] += 1
+                    queue.task_done()
+                except asyncio.TimeoutError:
+                    continue
+            except Exception as e:
+                logging.error(f"📱 {worker_name} 오류: {e}")
+                await asyncio.sleep(1)
+    
+    async def _optimized_batch_processor(self):
+        while True:
+            try:
+                for priority in ["HIGH", "MEDIUM", "LOW"]:
+                    batch_config = self.smart_priority.get_batch_config(priority)
+                    batch_queue = self.batch_queues[priority]
+                    if len(batch_queue) >= batch_config["size"]:
+                        batch = [batch_queue.popleft() for _ in range(min(batch_config["size"], len(batch_queue)))]
+                        await self._process_priority_batch(batch, priority)
+                        await asyncio.sleep(batch_config["interval"])
+                await asyncio.sleep(1)
+            except Exception as e:
+                logging.error(f"📱 최적화된 배치 처리 오류: {e}")
+                await asyncio.sleep(5)
+    
+    async def _process_priority_batch(self, batch: List[Dict], priority: str):
+        if not batch: return
+        try:
+            if priority == "HIGH":
+                for message in batch:
+                    await self._send_telegram_message(message["text"])
+                    await asyncio.sleep(0.1)
+                self.stats["batch_sent"] += 1
+            else:
+                combined_text = f"📊 <b>{priority} 배치 알림 ({len(batch)}개)</b>\n\n" + "\n\n" + "─" * 30 + "\n\n".join([msg["text"] for msg in batch])
+                if len(combined_text) > 4000:
+                    chunks = self._split_message(combined_text, 4000)
+                    for chunk in chunks:
+                        await self._send_telegram_message(chunk)
+                        await asyncio.sleep(0.5)
+                else:
+                    await self._send_telegram_message(combined_text)
+                self.stats["batch_sent"] += len(batch)
+            logging.info(f"📱 {priority} 배치 처리 완료: {len(batch)}개")
+        except Exception as e:
+            logging.error(f"📱 {priority} 배치 처리 실패: {e}")
+    
+    async def _immediate_send_processor(self):
+        while True:
+            try:
+                await asyncio.sleep(0.1)
+            except Exception as e:
+                logging.error(f"📱 즉시 전송 처리 오류: {e}")
+                await asyncio.sleep(1)
+    
+    async def _send_telegram_message(self, text: str, parse_mode: str = "HTML", disable_preview: bool = True) -> bool:
+        if not self.config["enabled"]: return False
+        if not self.bot_token or not self.chat_id:
+            logging.warning("텔레그램 bot_token 또는 chat_id가 설정되지 않았습니다. 환경 변수를 확인하세요.")
+            return False
+        try:
+            await self._check_rate_limit()
+            start_time = time.time()
+            url = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
+            data = {"chat_id": self.chat_id, "text": text, "parse_mode": parse_mode, "disable_web_page_preview": disable_preview}
+            async with aiohttp.ClientSession() as session:
+                async with session.post(url, json=data, timeout=self.config["timeout"]) as response:
+                    response_time = (time.time() - start_time) * 1000
+                    self._update_response_time_stats(response_time)
+                    if response.status == 200:
+                        self.stats["total_sent"] += 1
+                        self.stats["last_sent_time"] = time.time()
+                        return True
+                    elif response.status == 429:
+                        self.stats["rate_limited"] += 1
+                        retry_after = int(response.headers.get("Retry-After", 60))
+                        logging.warning(f"텔레그램 API 속도 제한. {retry_after}초 대기.")
+                        await asyncio.sleep(retry_after)
+                        return False
+                    else:
+                        logging.error(f"텔레그램 메시지 전송 실패: {response.status} - {await response.text()}")
+                        return False
+        except asyncio.TimeoutError:
+            logging.error("텔레그램 API 타임아웃.")
+            return False
+        except Exception as e:
+            logging.error(f"📱 텔레그램 전송 실패: {e}")
+            return False
+    
+    async def _check_rate_limit(self):
+        async with self.rate_limiter:
+            current_time = time.time()
+            while (self.last_sent_times and current_time - self.last_sent_times[0] < 1.0 and len(self.last_sent_times) >= self.config["rate_limit"]):
+                await asyncio.sleep(0.1)
+                current_time = time.time()
+            self.last_sent_times.append(current_time)
+    
+    def _update_response_time_stats(self, response_time: float):
+        total_requests = self.stats["total_sent"] + 1
+        current_avg = self.stats["avg_response_time"]
+        self.stats["avg_response_time"] = ((current_avg * (total_requests - 1) + response_time) / total_requests)
+    
+    def _split_message(self, text: str, max_length: int) -> List[str]:
+        chunks = []
+        current_chunk = ""
+        for line in text.split('\n'):
+            if len(current_chunk + line + '\n') <= max_length:
+                current_chunk += line + '\n'
+            else:
+                if current_chunk: chunks.append(current_chunk.strip())
+                current_chunk = line + '\n'
+        if current_chunk: chunks.append(current_chunk.strip())
+        return chunks
+    
+    async def send_phoenix95_brain_notification(self, brain_data: Dict, priority: str = None):
+        try:
+            signal_data = brain_data.get("signal_data", {})
+            phoenix_analysis = brain_data.get("phoenix_analysis", {})
+            notification_data = {"phoenix95_score": phoenix_analysis.get("phoenix_score", 0), "confidence": phoenix_analysis.get("ai_confidence", 0), "risk_level": "HIGH"}
+            if not priority: priority = self.smart_priority.calculate_smart_priority(notification_data)
+            self.stats["smart_priority_used"] += 1
+            message_text = self.templates["phoenix95_brain_analysis"].format(
+                symbol=signal_data.get("symbol", "UNKNOWN"), action=signal_data.get("action", "UNKNOWN").upper(),
+                phoenix_score=phoenix_analysis.get("phoenix_score", 0), confidence=phoenix_analysis.get("ai_confidence", 0),
+                recommended_leverage=phoenix_analysis.get("leverage_optimization", {}).get("recommended_leverage", 10),
+                kelly_fraction=phoenix_analysis.get("kelly_criterion", {}).get("kelly_fraction", 0),
+                position_size=phoenix_analysis.get("position_sizing", {}).get("recommended_size", 0) * 10000,
+                expected_return=phoenix_analysis.get("backtest_performance", {}).get("expected_return", "N/A"),
+                var_value=phoenix_analysis.get("risk_metrics", {}).get("var", "N/A"),
+                timestamp=datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
+            await self._smart_send_notification(message_text, priority, "brain_analysis")
+        except Exception as e:
+            logging.error(f"📱 Phoenix95 Brain 알림 실패: {e}")
+    
+    async def send_risk_service_decision(self, risk_data: Dict, priority: str = None):
+        try:
+            approved = risk_data.get("approved", False)
+            signal_data = risk_data.get("signal_data", {})
+            phoenix_analysis = risk_data.get("phoenix_analysis", {})
+            if approved:
+                decision, result, approval_icon = "승인", "거래 허가", "🛡️✅"
+                risk_profile = risk_data.get("risk_profile", {})
+                kelly_result = risk_data.get("kelly_result", {})
+                decision_content = f"""
+⚡ <b>승인된 레버리지: {risk_profile.get('leverage', 0)}x ISOLATED</b>
+• Kelly 비율: <b>{kelly_result.get('kelly_fraction', 0):.1%}</b>
+• 포지션 크기: <code>${risk_profile.get('position_size', 0) * 10000:,.2f}</code>
+
+🎯 <b>손익 설정</b>
+• 익절가: <code>${risk_profile.get('take_profit_price', 0):,.2f}</code> (+2%)
+• 손절가: <code>${risk_profile.get('stop_loss_price', 0):,.2f}</code> (-2%)
+• 청산가: <code>${risk_profile.get('liquidation_price', 0):,.2f}</code>
+"""
+                if not priority: priority = "HIGH"
+            else:
+                decision, result, approval_icon = "거부", "거래 차단", "🚫"
+                decision_content = f"""
+❌ <b>거부 사유:</b>
+{risk_data.get('reason', '사유 없음')}
+
+🔍 <b>상세 분석:</b>
+• 리스크 임계값 초과
+• 포트폴리오 한도 도달
+• 시장 조건 부적합
+"""
+                if not priority: priority = "MEDIUM"
+            message_text = self.templates["risk_service_decision"].format(
+                approval_icon=approval_icon, decision=decision, result=result,
+                symbol=signal_data.get("symbol", "UNKNOWN"), action=signal_data.get("action", "UNKNOWN").upper(),
+                phoenix_score=phoenix_analysis.get("phoenix_score", 0), decision_content=decision_content,
+                risk_score=risk_data.get("risk_score", 0), timestamp=datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
+            await self._smart_send_notification(message_text, priority, "risk_decision")
+        except Exception as e:
+            logging.error(f"📱 Risk Service 알림 실패: {e}")
+    
+    async def send_execution_result(self, execution_data: Dict, priority: str = None):
+        try:
+            execution_result = execution_data.get("execution_result", {})
+            signal = execution_data.get("signal", {})
+            success = execution_result.get("status") == "SUCCESS"
+            if success:
+                status, status_icon = "실행 완료", "⚡✅"
+                position = execution_result.get("position", {})
+                execution_content = f"""
+💰 <b>포지션 세부사항</b>
+• 수량: <code>{position.get('quantity', 0):.6f}</code>
+• 마진: <code>${position.get('margin_required', 0):,.2f}</code>
+• 포지션 ID: <code>{position.get('position_id', 'N/A')}</code>
+
+🎯 <b>손익 설정</b>
+• 익절가: <code>${position.get('take_profit_price', 0):,.2f}</code>
+• 손절가: <code>${position.get('stop_loss_price', 0):,.2f}</code>
+• 청산가: <code>${position.get('liquidation_price', 0):,.2f}</code>
+"""
+                if not priority: priority = "HIGH"
+            else:
+                status, status_icon = "실행 실패", "❌"
+                execution_content = f"""
+❌ <b>실패 사유:</b>
+{execution_result.get('message', '알 수 없는 오류')}
+
+🔍 <b>상세 정보:</b>
+• 오류 코드: {execution_result.get('error_code', 'N/A')}
+• 재시도 가능: {execution_result.get('retryable', False)}
+"""
+                if not priority: priority = "CRITICAL"
+            message_text = self.templates["trade_execution_result"].format(
+                status_icon=status_icon, status=status,
+                symbol=signal.get("symbol", "UNKNOWN"), action=signal.get("action", "UNKNOWN").upper(),
+                entry_price=execution_result.get("position", {}).get("entry_price", 0),
+                leverage=execution_result.get("position", {}).get("leverage", 1),
+                execution_content=execution_content, execution_time=execution_result.get("execution_time_ms", 0),
+                timestamp=datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
+            await self._smart_send_notification(message_text, priority, "trade_execution")
+        except Exception as e:
+            logging.error(f"📱 Execute Service 알림 실패: {e}")
+    
+    async def send_pipeline_status_update(self, pipeline_stats: Dict):
+        try:
+            pipeline_status = pipeline_stats.get("pipeline_status", {})
+            data_flow = pipeline_stats.get("data_flow", {})
+            metrics = pipeline_stats.get("pipeline_metrics", {})
+            service_names = {"webhook_server": "웹훅 서버", "brain_service": "Phoenix95 Brain", "risk_service": "리스크 가드", "execute_service": "거래 실행기", "notify_service": "알림 허브"}
+            service_status = "\n".join([f"• {service_names.get(service, service)}: {status_info['status'].upper()}" for service, status_info in pipeline_status.items()])
+            flow_names = {"webhook_to_brain": "웹훅 → Brain", "brain_to_risk": "Brain → Risk", "risk_to_execute": "Risk → Execute", "execute_to_notify": "Execute → Notify"}
+            data_flow_status = "\n".join([f"• {flow_names.get(flow, flow)}: {flow_data['count']}개 처리" for flow, flow_data in data_flow.items()])
+            total = metrics.get("total_signals_processed", 0)
+            successful = metrics.get("successful_executions", 0)
+            success_rate = (successful / total * 100) if total > 0 else 0
+            message_text = self.templates["pipeline_status"].format(
+                service_status=service_status, data_flow_status=data_flow_status,
+                cpu_percent=psutil.cpu_percent(), memory_percent=psutil.virtual_memory().percent,
+                signals_processed=total, success_rate=success_rate,
+                timestamp=datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
+            await self._smart_send_notification(message_text, "LOW", "pipeline_status")
+        except Exception as e:
+            logging.error(f"📱 파이프라인 상태 알림 실패: {e}")
+    
+    async def send_smart_priority_summary(self):
+        try:
+            priority_stats = self.smart_priority.get_priority_statistics()
+            message_text = self.templates["smart_priority_summary"].format(
+                critical_count=priority_stats["CRITICAL"]["count"], critical_avg=priority_stats["CRITICAL"]["avg_phoenix_score"],
+                high_count=priority_stats["HIGH"]["count"], high_avg=priority_stats["HIGH"]["avg_phoenix_score"],
+                medium_count=priority_stats["MEDIUM"]["count"], medium_avg=priority_stats["MEDIUM"]["avg_phoenix_score"],
+                low_count=priority_stats["LOW"]["count"], low_avg=priority_stats["LOW"]["avg_phoenix_score"],
+                immediate_sent=self.stats["immediate_sent"], batch_sent=self.stats["batch_sent"],
+                avg_response_time=self.stats["avg_response_time"],
+                success_rate=(self.stats["successful_sent"] / max(self.stats["total_sent"], 1)) * 100,
+                timestamp=datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
+            await self._smart_send_notification(message_text, "LOW", "priority_summary")
+        except Exception as e:
+            logging.error(f"📱 우선순위 요약 알림 실패: {e}")
+    
+    async def _smart_send_notification(self, message: str, priority: str, notification_type: str):
+        try:
+            if self.smart_priority.should_send_immediate(priority, notification_type):
+                success = await self._send_telegram_message(message)
+                if success: self.stats["immediate_sent"] += 1
+                logging.info(f"📱 즉시 알림 전송: {priority} - {notification_type}")
+            else:
+                if priority in self.batch_queues:
+                    try:
+                        self.batch_queues[priority].append({"text": message, "priority": priority, "type": notification_type, "timestamp": time.time()})
+                        logging.info(f"📱 배치 큐 추가: {priority} - {notification_type}")
+                    except:
+                        await self._queue_message(message, priority)
+                else:
+                    await self._queue_message(message, priority)
+        except Exception as e:
+            logging.error(f"📱 스마트 전송 실패: {e}")
+    
+    async def _queue_message(self, text: str, priority: str = "MEDIUM"):
+        try:
+            message_hash = hashlib.md5(text.encode()).hexdigest()
+            current_time = time.time()
+            if message_hash in self.alert_cooldowns:
+                if current_time - self.alert_cooldowns[message_hash] < config.MONITORING["alert_cooldown"]:
+                    return
+            self.alert_cooldowns[message_hash] = current_time
+            queue = self.message_queues.get(priority, self.message_queues["MEDIUM"])
+            message_data = {"text": text, "priority": priority, "timestamp": current_time, "parse_mode": "HTML", "disable_preview": True}
+            try:
+                queue.put_nowait(message_data)
+            except asyncio.QueueFull:
+                self.stats["queue_overflow"] += 1
+        except Exception as e:
+            logging.error(f"📱 메시지 큐 추가 실패: {e}")
+    
+    async def send_trade_notification(self, trade_data: Dict, priority: str = "HIGH"):
+        await self.send_execution_result({"execution_result": trade_data, "signal": trade_data}, priority)
+    
+    async def send_liquidation_warning(self, liquidation_data: Dict, priority: str = "CRITICAL"):
+        try:
+            message_text = self.templates["liquidation_warning"].format(
+                symbol=liquidation_data.get("symbol", "UNKNOWN"), action=liquidation_data.get("action", "UNKNOWN").upper(),
+                leverage=liquidation_data.get("leverage", 1), current_price=liquidation_data.get("current_price", 0),
+                liquidation_price=liquidation_data.get("liquidation_price", 0), risk_level=liquidation_data.get("risk_level", "CRITICAL"),
+                distance_percent=liquidation_data.get("distance_percent", 0), estimated_loss=liquidation_data.get("estimated_loss", 0),
+                timestamp=datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
+            await self._smart_send_notification(message_text, priority, "liquidation_warning")
+        except Exception as e:
+            logging.error(f"📱 청산 경고 알림 실패: {e}")
+    
+    async def send_system_alert(self, alert_data: Dict, priority: str = "HIGH"):
+        try:
+            message_text = f"""
+🔧 <b>시스템 알림</b>
+
+🎯 <b>서비스:</b> {alert_data.get('service', 'UNKNOWN')}
+📊 <b>상태:</b> {alert_data.get('status', 'UNKNOWN')}
+🔍 <b>메시지:</b> {alert_data.get('message', '메시지 없음')}
+
+📈 <b>시스템 정보:</b>
+• CPU: {alert_data.get('cpu_percent', 0):.1f}%
+• 메모리: {alert_data.get('memory_percent', 0):.1f}%
+• 활성 포지션: {alert_data.get('active_positions', 0)}개
+
+⏰ {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
+"""
+            await self._smart_send_notification(message_text, priority, "system_alert")
+        except Exception as e:
+            logging.error(f"📱 시스템 알림 실패: {e}")
+
+    # <<< 2. 새로운 성능 알림 함수 추가
+    async def send_performance_alert(self, perf_data: Dict, priority: str = "HIGH"):
+        """성능 경고 알림"""
+        try:
+            message_text = self.templates["performance_alert"].format(
+                severity=perf_data.get("severity", "UNKNOWN"),
+                metric=perf_data.get("metric", "N/A"),
+                current_value=perf_data.get("current_value", "N/A"),
+                threshold=perf_data.get("threshold", "N/A"),
+                impact_description=perf_data.get("impact_description", "성능에 영향을 줄 수 있습니다."),
+                recommended_actions=perf_data.get("recommended_actions", "시스템 리소스 확인 및 최적화가 필요합니다."),
+                timestamp=datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+            )
+            await self._smart_send_notification(message_text, priority, "performance_alert")
+        except Exception as e:
+            logging.error(f"📱 성능 알림 전송 실패: {e}")
+
+    def get_notification_stats(self) -> Dict:
+        """알림 통계 조회"""
+        queue_sizes = {priority: queue.qsize() for priority, queue in self.message_queues.items()}
+        batch_sizes = {priority: len(queue) for priority, queue in self.batch_queues.items()}
+        return {
+            "stats": self.stats.copy(),
+            "queue_sizes": queue_sizes,
+            "batch_sizes": batch_sizes,
+            "total_queue_size": sum(queue_sizes.values()),
+            "total_batch_size": sum(batch_sizes.values()),
+            "rate_limit_remaining": self.config["rate_limit"] - len(self.last_sent_times),
+            "cooldown_entries": len(self.alert_cooldowns),
+            "enabled": self.config["enabled"],
+            "priority_stats": self.smart_priority.get_priority_statistics()
+        }
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#                         🔄 전체 파이프라인 모니터링 시스템
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class PipelineMonitor:
+    """전체 서비스 파이프라인 모니터링 시스템"""
+    def __init__(self, telegram_manager: EnhancedTelegramNotificationManager):
+        self.telegram_manager = telegram_manager
+        self.services_config = config.SERVICES
+        self.pipeline_status = {name: {"status": "unknown", "last_check": 0} for name in self.services_config if self.services_config[name].get("enabled")}
+        self.data_flow = {
+            "webhook_to_brain": {"count": 0, "last_flow": 0},
+            "brain_to_risk": {"count": 0, "last_flow": 0},
+            "risk_to_execute": {"count": 0, "last_flow": 0},
+            "execute_to_notify": {"count": 0, "last_flow": 0}
+        }
+        self.pipeline_metrics = {
+            "total_signals_processed": 0,
+            "successful_executions": 0,
+            "failed_executions": 0,
+            "start_time": time.time()
+        }
+        self.lock = asyncio.Lock()
+
+    async def _check_service_health(self, service_name: str, service_info: Dict):
+        url = service_info['url'] + service_info.get('health_endpoint', '/health')
+        try:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=5)) as session:
+                async with session.get(url) as response:
+                    if response.status == 200:
+                        async with self.lock:
+                            self.pipeline_status[service_name] = {"status": "healthy", "last_check": time.time(), "details": await response.json()}
+                    else:
+                        async with self.lock:
+                            self.pipeline_status[service_name] = {"status": "unhealthy", "last_check": time.time(), "details": {"status_code": response.status}}
+        except Exception as e:
+            async with self.lock:
+                self.pipeline_status[service_name] = {"status": "error", "last_check": time.time(), "details": {"error": str(e)}}
+
+    async def _monitor_loop(self):
+        while True:
+            tasks = [self._check_service_health(name, info) for name, info in self.services_config.items() if info.get("enabled")]
+            await asyncio.gather(*tasks)
+            await asyncio.sleep(config.MONITORING['pipeline_check_interval'])
+
+    async def start_monitoring(self):
+        logging.info("🔄 파이프라인 모니터링 시작")
+        return [asyncio.create_task(self._monitor_loop())]
+
+    def record_data_flow(self, flow_name: str, success: bool):
+        if flow_name in self.data_flow:
+            self.data_flow[flow_name]["count"] += 1
+            self.data_flow[flow_name]["last_flow"] = time.time()
+
+    def record_signal_processing(self, success: bool):
+        self.pipeline_metrics["total_signals_processed"] += 1
+        if success:
+            self.pipeline_metrics["successful_executions"] += 1
+        else:
+            self.pipeline_metrics["failed_executions"] += 1
+
+    def get_pipeline_stats(self) -> Dict:
+        uptime_seconds = time.time() - self.pipeline_metrics['start_time']
+        return {
+            "pipeline_status": self.pipeline_status,
+            "data_flow": self.data_flow,
+            "pipeline_metrics": self.pipeline_metrics,
+            "uptime_hours": uptime_seconds / 3600
+        }
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#                          📊 향상된 성능 모니터링 시스템
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class EnhancedPerformanceMonitor:
+    """통합 성능 모니터링 시스템 (파이프라인 통합)"""
+    
+    def __init__(self, telegram_manager: EnhancedTelegramNotificationManager, 
+                 pipeline_monitor: PipelineMonitor):
+        self.telegram = telegram_manager
+        self.pipeline = pipeline_monitor
+        self.config_monitor = config.MONITORING
+        
+        # 메트릭 저장소
+        self.metrics_history = deque(maxlen=1440)  # 24시간
+        self.alert_history = deque(maxlen=1000)
+        
+        # 성능 통계
+        self.performance_stats = {
+            "start_time": time.time(),
+            "total_checks": 0,
+            "alerts_sent": 0,
+            "avg_response_time": 0.0,
+            "uptime_percent": 100.0,
+            "last_alert_time": 0
+        }
+        
+        logging.info("📊 향상된 성능 모니터링 시스템 초기화 완료")
+    
+    async def start_enhanced_monitoring(self):
+        """향상된 모니터링 시작"""
+        logging.info("📊 통합 성능 모니터링 시작")
+        
+        tasks = [
+            asyncio.create_task(self._system_metrics_collector()),
+            asyncio.create_task(self._integrated_health_checker()),
+            asyncio.create_task(self._performance_analyzer()),
+            asyncio.create_task(self._alert_processor())
+        ]
+        
+        # 파이프라인 모니터링 태스크 추가
+        pipeline_tasks = await self.pipeline.start_monitoring()
+        tasks.extend(pipeline_tasks)
+        
+        return tasks
+    
+    async def _system_metrics_collector(self):
+        """시스템 메트릭 수집기"""
+        while True:
+            try:
+                metrics = await self._collect_system_metrics()
+                self.metrics_history.append(metrics)
+                
+                # 임계값 체크
+                await self._check_thresholds(metrics)
+                
+                await asyncio.sleep(self.config_monitor["metrics_interval"])
+                
+            except Exception as e:
+                logging.error(f"📊 메트릭 수집 오류: {e}")
+                await asyncio.sleep(10)
+    
+    async def _collect_system_metrics(self) -> Dict:
+        """시스템 메트릭 수집 (기본 로직 유지하되 확장)"""
+        try:
+            # 기본 시스템 리소스
+            cpu_percent = psutil.cpu_percent(interval=1)
+            memory = psutil.virtual_memory()
+            disk = psutil.disk_usage('/')
+            
+            # 네트워크 통계
+            network = psutil.net_io_counters()
+            
+            # 프로세스 정보
+            process = psutil.Process()
+            process_memory = process.memory_info().rss / 1024 / 1024
+            process_cpu = process.cpu_percent()
+            
+            # 스레드 수
+            thread_count = threading.active_count()
+            
+            # 텔레그램 매니저 통계
+            telegram_stats = self.telegram.get_notification_stats()
+            
+            # 파이프라인 통계
+            pipeline_stats = self.pipeline.get_pipeline_stats()
+            
+            return {
+                "timestamp": time.time(),
+                "system": {
+                    "cpu_percent": cpu_percent,
+                    "memory_percent": memory.percent,
+                    "memory_available_gb": memory.available / (1024**3),
+                    "disk_percent": disk.percent,
+                    "disk_free_gb": disk.free / (1024**3),
+                    "process_memory_mb": process_memory,
+                    "process_cpu_percent": process_cpu,
+                    "thread_count": thread_count
+                },
+                "telegram": {
+                    "queue_size": telegram_stats["total_queue_size"],
+                    "batch_size": telegram_stats["total_batch_size"],
+                    "success_rate": (telegram_stats["stats"]["successful_sent"] / 
+                                   max(telegram_stats["stats"]["total_sent"], 1)) * 100,
+                    "avg_response_time": telegram_stats["stats"]["avg_response_time"]
+                },
+                "pipeline": {
+                    "healthy_services": sum(1 for status in pipeline_stats["pipeline_status"].values() 
+                                          if status["status"] == "healthy"),
+                    "total_services": len(pipeline_stats["pipeline_status"]),
+                    "total_signals": pipeline_stats["pipeline_metrics"]["total_signals_processed"],
+                    "success_rate": (pipeline_stats["pipeline_metrics"]["successful_executions"] / 
+                                   max(pipeline_stats["pipeline_metrics"]["total_signals_processed"], 1)) * 100
+                }
+            }
+            
+        except Exception as e:
+            logging.error(f"📊 메트릭 수집 실패: {e}")
+            return {"timestamp": time.time(), "error": str(e)}
+    
+    async def _integrated_health_checker(self):
+        """통합 헬스체크 (파이프라인과 연동)"""
+        while True:
+            try:
+                # 시스템 상태 요약
+                current_metrics = list(self.metrics_history)[-1] if self.metrics_history else {}
+                pipeline_stats = self.pipeline.get_pipeline_stats()
+                
+                # 전체 건강도 계산
+                health_score = await self._calculate_overall_health(current_metrics, pipeline_stats)
+                
+                # 건강도가 낮으면 알림
+                if health_score < 70:
+                    await self._send_health_degradation_alert(health_score, current_metrics, pipeline_stats)
+                
+                await asyncio.sleep(self.config_monitor["health_check_interval"])
+                
+            except Exception as e:
+                logging.error(f"📊 통합 헬스체크 오류: {e}")
+                await asyncio.sleep(60)
+    
+    async def _calculate_overall_health(self, metrics: Dict, pipeline_stats: Dict) -> float:
+        """전체 건강도 계산"""
+        try:
+            scores = []
+            
+            # 시스템 점수 (40%)
+            if "system" in metrics:
+                sys_metrics = metrics["system"]
+                system_score = (
+                    (100 - sys_metrics.get("cpu_percent", 0)) * 0.3 +
+                    (100 - sys_metrics.get("memory_percent", 0)) * 0.4 +
+                    (100 - sys_metrics.get("disk_percent", 0)) * 0.2 +
+                    min(100, (50 - sys_metrics.get("thread_count", 50)) * 2) * 0.1
+                )
+                scores.append(("system", system_score, 0.4))
+            
+            # 텔레그램 점수 (20%)
+            if "telegram" in metrics:
+                tg_metrics = metrics["telegram"]
+                telegram_score = (
+                    tg_metrics.get("success_rate", 0) * 0.6 +
+                    max(0, 100 - tg_metrics.get("queue_size", 0) / 10) * 0.3 +
+                    max(0, 100 - tg_metrics.get("avg_response_time", 0) / 20) * 0.1
+                )
+                scores.append(("telegram", telegram_score, 0.2))
+            
+            # 파이프라인 점수 (40%)
+            pipeline_metrics = pipeline_stats.get("pipeline_metrics", {})
+            pipeline_score = (
+                pipeline_stats.get("pipeline", {}).get("success_rate", 0) * 0.5 +
+                (pipeline_stats.get("pipeline", {}).get("healthy_services", 0) / 
+                 max(pipeline_stats.get("pipeline", {}).get("total_services", 1), 1)) * 100 * 0.5
+            )
+            scores.append(("pipeline", pipeline_score, 0.4))
+            
+            # 가중 평균 계산
+            total_score = sum(score * weight for _, score, weight in scores)
+            
+            return total_score
+            
+        except Exception as e:
+            logging.error(f"📊 건강도 계산 오류: {e}")
+            return 50.0  # 기본값
+    
+    async def _send_health_degradation_alert(self, health_score: float, metrics: Dict, pipeline_stats: Dict):
+        """전체 건강도 저하 알림"""
+        try:
+            # 중복 알림 방지 (30분 쿨다운)
+            current_time = time.time()
+            if (self.performance_stats["last_alert_time"] > 0 and
+                current_time - self.performance_stats["last_alert_time"] < 1800):
+                return
+            
+            sys_metrics = metrics.get("system", {})
+            tg_metrics = metrics.get("telegram", {})
+            pipeline_metrics = metrics.get("pipeline", {})
+            
+            message = f"""
+⚠️ <b>시스템 건강도 저하</b>
+
+📊 <b>전체 건강도: {health_score:.1f}/100</b>
+
+🖥️ <b>시스템 상태:</b>
+• CPU: {sys_metrics.get('cpu_percent', 0):.1f}%
+• 메모리: {sys_metrics.get('memory_percent', 0):.1f}%
+• 디스크: {sys_metrics.get('disk_percent', 0):.1f}%
+• 스레드: {sys_metrics.get('thread_count', 0)}개
+
+📱 <b>텔레그램:</b>
+• 성공률: {tg_metrics.get('success_rate', 0):.1f}%
+• 큐 크기: {tg_metrics.get('queue_size', 0)}개
+• 응답시간: {tg_metrics.get('avg_response_time', 0):.0f}ms
+
+🔄 <b>파이프라인:</b>
+• 건강한 서비스: {pipeline_metrics.get('healthy_services', 0)}/{pipeline_metrics.get('total_services', 0)}
+• 파이프라인 성공률: {pipeline_metrics.get('success_rate', 0):.1f}%
+
+🔧 <b>권장 조치:</b>
+• 시스템 리소스 확인
+• 서비스 재시작 고려
+• 로그 분석 수행
+
+⏰ {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}
+"""
+            
+            alert_data = {
+                "service": "통합 모니터링",
+                "status": f"건강도 저하 ({health_score:.1f}점)",
+                "message": message,
+                "cpu_percent": sys_metrics.get('cpu_percent', 0),
+                "memory_percent": sys_metrics.get('memory_percent', 0),
+                "active_positions": 0
+            }
+            
+            await self.telegram.send_system_alert(alert_data, "HIGH")
+            self.performance_stats["last_alert_time"] = current_time
+            
+        except Exception as e:
+            logging.error(f"📊 건강도 저하 알림 실패: {e}")
+    
+    async def _check_thresholds(self, metrics: Dict):
+        """임계값 체크 (기본 로직 유지)"""
+        if "error" in metrics or "system" not in metrics:
+            return
+        
+        sys_metrics = metrics["system"]
+        thresholds = self.config_monitor["performance_thresholds"]
+        alerts = []
+        
+        # 기존 임계값 체크 로직...
+        if sys_metrics["cpu_percent"] > thresholds["cpu_percent"]:
+            alerts.append({
+                "type": "CPU_HIGH",
+                "metric": "CPU 사용률",
+                "current_value": f"{sys_metrics['cpu_percent']:.1f}%",
+                "threshold": f"{thresholds['cpu_percent']}%",
+                "severity": "HIGH" if sys_metrics["cpu_percent"] > 90 else "MEDIUM"
+            })
+        
+        # 알림 전송
+        for alert in alerts:
+            await self._send_performance_alert(alert)
+    
+    async def _send_performance_alert(self, alert_data: Dict):
+        """성능 알림 전송 (기본 로직 유지)"""
+        try:
+            current_time = time.time()
+            
+            if (self.performance_stats["last_alert_time"] > 0 and
+                current_time - self.performance_stats["last_alert_time"] < 300):
+                return
+            
+            # 기존 성능 알림 로직...
+            perf_data = {
+                "metric": alert_data["metric"],
+                "current_value": alert_data["current_value"],
+                "threshold": alert_data["threshold"],
+                "severity": alert_data["severity"],
+                "impact_description": "시스템 성능에 영향을 줄 수 있음",
+                "recommended_actions": "시스템 리소스 확인 및 최적화"
+            }
+            
+            await self.telegram.send_performance_alert(perf_data, alert_data["severity"])
+            
+            self.performance_stats["alerts_sent"] += 1
+            self.performance_stats["last_alert_time"] = current_time
+            
+        except Exception as e:
+            logging.error(f"📊 성능 알림 전송 실패: {e}")
+    
+    async def _performance_analyzer(self):
+        """성능 분석기 (기본 로직 + 파이프라인 분석)"""
+        while True:
+            try:
+                await asyncio.sleep(300)
+                
+                if len(self.metrics_history) < 10:
+                    continue
+                
+                # 기존 트렌드 분석...
+                recent_metrics = list(self.metrics_history)[-60:]
+                
+                # 파이프라인 성능 분석 추가
+                pipeline_stats = self.pipeline.get_pipeline_stats()
+                await self._analyze_pipeline_performance(pipeline_stats)
+                
+                # 정기 성능 요약 전송
+                await self._send_performance_summary()
+                
+            except Exception as e:
+                logging.error(f"📊 성능 분석 오류: {e}")
+                await asyncio.sleep(60)
+    
+    async def _analyze_pipeline_performance(self, pipeline_stats: Dict):
+        """파이프라인 성능 분석"""
+        try:
+            metrics = pipeline_stats.get("pipeline_metrics", {})
+            
+            # 성공률이 크게 떨어진 경우
+            success_rate = (metrics.get("successful_executions", 0) / 
+                          max(metrics.get("total_signals_processed", 1), 1)) * 100
+            
+            if success_rate < 50 and metrics.get("total_signals_processed", 0) > 10:
+                logging.warning(f"📊 파이프라인 성공률 저하: {success_rate:.1f}%")
+            
+            # 데이터 흐름 정체 분석
+            data_flow = pipeline_stats.get("data_flow", {})
+            current_time = time.time()
+            
+            for flow_name, flow_data in data_flow.items():
+                if (flow_data.get("last_flow", 0) > 0 and 
+                    current_time - flow_data["last_flow"] > 600):  # 10분 정체
+                    logging.warning(f"📊 데이터 흐름 정체: {flow_name}")
+            
+        except Exception as e:
+            logging.error(f"📊 파이프라인 성능 분석 오류: {e}")
+    
+    async def _send_performance_summary(self):
+        """성능 요약 전송 (1시간마다)"""
+        try:
+            current_time = time.time()
+            
+            # 1시간 간격 체크
+            if not hasattr(self, "_last_summary_time"):
+                self._last_summary_time = 0
+            
+            if current_time - self._last_summary_time < 3600:
+                return
+            
+            # 파이프라인 통계와 함께 요약 전송
+            pipeline_stats = self.pipeline.get_pipeline_stats()
+            await self.telegram.send_pipeline_status_update(pipeline_stats)
+            
+            self._last_summary_time = current_time
+            
+        except Exception as e:
+            logging.error(f"📊 성능 요약 전송 실패: {e}")
+    
+    async def _alert_processor(self):
+        """알림 처리기 (기존 로직)"""
+        while True:
+            try:
+                await asyncio.sleep(3600)
+                await self._send_hourly_summary()
+                
+            except Exception as e:
+                logging.error(f"📊 알림 처리 오류: {e}")
+                await asyncio.sleep(60)
+    
+    async def _send_hourly_summary(self):
+        """시간별 요약 전송 (기존 로직 유지)"""
+        try:
+            if not self.metrics_history:
+                return
+            
+            hour_ago = time.time() - 3600
+            recent_metrics = [m for m in self.metrics_history if m["timestamp"] > hour_ago]
+            
+            if not recent_metrics:
+                return
+            
+            # 기존 요약 로직...
+            system_metrics = [m.get("system", {}) for m in recent_metrics if "system" in m]
+            if system_metrics:
+                avg_cpu = np.mean([m.get("cpu_percent", 0) for m in system_metrics])
+                avg_memory = np.mean([m.get("memory_percent", 0) for m in system_metrics])
+                avg_disk = np.mean([m.get("disk_percent", 0) for m in system_metrics])
+                
+                # 파이프라인 정보 추가
+                pipeline_stats = self.pipeline.get_pipeline_stats()
+                healthy_services = sum(1 for status in pipeline_stats["pipeline_status"].values() 
+                                     if status["status"] == "healthy")
+                total_services = len(pipeline_stats["pipeline_status"])
+                
+                alert_data = {
+                    "service": "통합 모니터링 허브",
+                    "status": "정상 운영",
+                    "message": f"시간별 성능 요약\n• CPU: {avg_cpu:.1f}% | 메모리: {avg_memory:.1f}% | 디스크: {avg_disk:.1f}%\n• 파이프라인: {healthy_services}/{total_services} 서비스 건강\n• 처리 신호: {pipeline_stats['pipeline_metrics']['total_signals_processed']}개",
+                    "cpu_percent": avg_cpu,
+                    "memory_percent": avg_memory,
+                    "active_positions": 0
+                }
+                
+                await self.telegram.send_system_alert(alert_data, "LOW")
+            
+        except Exception as e:
+            logging.error(f"📊 시간별 요약 전송 실패: {e}")
+    
+    def get_monitoring_stats(self) -> Dict:
+        """모니터링 통계 조회 (파이프라인 정보 포함)"""
+        if not self.metrics_history:
+            return {"error": "메트릭 데이터 없음"}
+        
+        recent_metrics = list(self.metrics_history)[-60:]
+        pipeline_stats = self.pipeline.get_pipeline_stats()
+        
+        # 시스템 메트릭 평균
+        system_metrics = [m.get("system", {}) for m in recent_metrics if "system" in m]
+        
+        if system_metrics:
+            avg_system = {
+                "avg_cpu_percent": np.mean([m.get("cpu_percent", 0) for m in system_metrics]),
+                "avg_memory_percent": np.mean([m.get("memory_percent", 0) for m in system_metrics]),
+                "avg_disk_percent": np.mean([m.get("disk_percent", 0) for m in system_metrics]),
+                "thread_count": system_metrics[-1].get("thread_count", 0) if system_metrics else 0
+            }
+        else:
+            avg_system = {
+                "avg_cpu_percent": 0,
+                "avg_memory_percent": 0,
+                "avg_disk_percent": 0,
+                "thread_count": 0
+            }
+        
+        return {
+            "system_metrics": avg_system,
+            "pipeline_stats": pipeline_stats,
+            "performance_stats": self.performance_stats.copy(),
+            "alert_count": len(self.alert_history),
+            "metrics_count": len(self.metrics_history),
+            "uptime_seconds": time.time() - self.performance_stats["start_time"]
+        }
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#                          🌐 향상된 실시간 대시보드 (파이프라인 시각화)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class EnhancedRealTimeDashboard:
+    """향상된 실시간 대시보드 (파이프라인 시각화 포함)"""
+    
+    def __init__(self, telegram_manager: EnhancedTelegramNotificationManager, 
+                 performance_monitor: EnhancedPerformanceMonitor,
+                 pipeline_monitor: PipelineMonitor):
+        self.telegram = telegram_manager
+        self.monitor = performance_monitor
+        self.pipeline = pipeline_monitor
+        self.config_dash = config.DASHBOARD
+        
+        # WebSocket 연결 관리
+        self.active_connections: List[WebSocket] = []
+        
+        # 차트 데이터 캐시
+        self.chart_data_cache = {}
+        self.last_chart_update = 0
+        
+        logging.info("🌐 향상된 실시간 대시보드 초기화 완료")
+    
+    def generate_enhanced_dashboard_html(self) -> str:
+        """향상된 대시보드 HTML 생성"""
+        
+        # 통계 데이터 수집
+        telegram_stats = self.telegram.get_notification_stats()
+        monitoring_stats = self.monitor.get_monitoring_stats()
+        pipeline_stats = self.pipeline.get_pipeline_stats()
+        
+        return f"""
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{self.config_dash["title"]}</title>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chartjs-adapter-date-fns/dist/chartjs-adapter-date-fns.bundle.min.js"></script>
+    <style>
+        * {{
+            margin: 0;
+            padding: 0;
+            box-sizing: border-box;
+        }}
+        
+        body {{
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background: linear-gradient(135deg, #0f0f23 0%, #1a1a2e 50%, #16213e 100%);
+            color: #ffffff;
+            min-height: 100vh;
+            padding: 20px;
+        }}
+        
+        .header {{
+            text-align: center;
+            margin-bottom: 30px;
+            padding: 25px;
+            background: rgba(255, 255, 255, 0.1);
+            border-radius: 15px;
+            backdrop-filter: blur(15px);
+            border: 1px solid rgba(0, 255, 136, 0.3);
+        }}
+        
+        .header h1 {{
+            font-size: 2.8em;
+            background: linear-gradient(45deg, #00ff88, #00ccff);
+            -webkit-background-clip: text;
+            -webkit-text-fill-color: transparent;
+            text-shadow: 0 0 30px rgba(0, 255, 136, 0.5);
+            margin-bottom: 10px;
+        }}
+        
+        .phoenix-badge {{
+            display: inline-block;
+            background: linear-gradient(45deg, #ff6b35, #f7931e);
+            padding: 8px 20px;
+            border-radius: 25px;
+            font-size: 1.1em;
+            font-weight: bold;
+            margin-top: 10px;
+            box-shadow: 0 4px 15px rgba(247, 147, 30, 0.3);
+        }}
+        
+        .status-indicator {{
+            display: inline-block;
+            width: 12px;
+            height: 12px;
+            border-radius: 50%;
+            margin-right: 8px;
+            animation: pulse 2s infinite;
+        }}
+        
+        .status-healthy {{ background: #00ff88; }}
+        .status-warning {{ background: #ffaa00; }}
+        .status-critical {{ background: #ff4444; }}
+        
+        @keyframes pulse {{
+            0% {{ opacity: 1; }}
+            50% {{ opacity: 0.5; }}
+            100% {{ opacity: 1; }}
+        }}
+        
+        .pipeline-container {{
+            margin-bottom: 30px;
+            padding: 20px;
+            background: rgba(255, 255, 255, 0.05);
+            border-radius: 15px;
+            border: 1px solid rgba(0, 255, 136, 0.2);
+        }}
+        
+        .pipeline-title {{
+            font-size: 1.5em;
+            color: #00ff88;
+            margin-bottom: 20px;
+            text-align: center;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            gap: 10px;
+        }}
+        
+        .pipeline-flow {{
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 10px;
+        }}
+        
+        .pipeline-step {{
+            flex: 1;
+            min-width: 150px;
+            background: rgba(255, 255, 255, 0.1);
+            border-radius: 12px;
+            padding: 15px;
+            text-align: center;
+            border: 2px solid transparent;
+            transition: all 0.3s ease;
+        }}
+        
+        .pipeline-step.healthy {{
+            border-color: #00ff88;
+            box-shadow: 0 4px 20px rgba(0, 255, 136, 0.2);
+        }}
+        
+        .pipeline-step.warning {{
+            border-color: #ffaa00;
+            box-shadow: 0 4px 20px rgba(255, 170, 0, 0.2);
+        }}
+        
+        .pipeline-step.error {{
+            border-color: #ff4444;
+            box-shadow: 0 4px 20px rgba(255, 68, 68, 0.2);
+        }}
+        
+        .step-icon {{
+            font-size: 2em;
+            margin-bottom: 10px;
+        }}
+        
+        .step-name {{
+            font-weight: bold;
+            margin-bottom: 8px;
+            font-size: 1.1em;
+        }}
+        
+        .step-status {{
+            padding: 4px 8px;
+            border-radius: 8px;
+            font-size: 0.9em;
+            font-weight: bold;
+            margin-bottom: 5px;
+        }}
+        
+        .step-detail {{
+            font-size: 0.8em;
+            color: #cccccc;
+        }}
+        
+        .pipeline-arrow {{
+            font-size: 1.5em;
+            color: #00ff88;
+            font-weight: bold;
+        }}
+        
+        .data-flow-stats {{
+            margin-top: 20px;
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+            gap: 15px;
+        }}
+        
+        .flow-item {{
+            background: rgba(0, 255, 136, 0.1);
+            border-radius: 10px;
+            padding: 12px;
+            text-align: center;
+            border: 1px solid rgba(0, 255, 136, 0.3);
+        }}
+        
+        .flow-label {{
+            font-size: 0.9em;
+            color: #cccccc;
+            margin-bottom: 5px;
+        }}
+        
+        .flow-value {{
+            font-size: 1.3em;
+            color: #00ff88;
+            font-weight: bold;
+        }}
+        
+        .dashboard-grid {{
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(350px, 1fr));
+            gap: 20px;
+            margin-bottom: 30px;
+        }}
+        
+        .card {{
+            background: rgba(255, 255, 255, 0.05);
+            border-radius: 15px;
+            padding: 25px;
+            backdrop-filter: blur(10px);
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            transition: transform 0.3s ease, box-shadow 0.3s ease;
+        }}
+        
+        .card:hover {{
+            transform: translateY(-5px);
+            box-shadow: 0 15px 40px rgba(0, 255, 136, 0.2);
+        }}
+        
+        .card-title {{
+            font-size: 1.4em;
+            color: #00ff88;
+            margin-bottom: 20px;
+            display: flex;
+            align-items: center;
+            gap: 10px;
+        }}
+        
+        .card-icon {{
+            font-size: 1.5em;
+        }}
+        
+        .metric-item {{
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding: 12px 0;
+            border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+        }}
+        
+        .metric-item:last-child {{
+            border-bottom: none;
+        }}
+        
+        .metric-label {{
+            color: #cccccc;
+            font-weight: 500;
+        }}
+        
+        .metric-value {{
+            color: #00ff88;
+            font-weight: bold;
+            font-size: 1.1em;
+        }}
+        
+        .metric-value.warning {{
+            color: #ffaa00;
+        }}
+        
+        .metric-value.critical {{
+            color: #ff4444;
+        }}
+        
+        .priority-grid {{
+            display: grid;
+            grid-template-columns: repeat(2, 1fr);
+            gap: 10px;
+            margin-top: 15px;
+        }}
+        
+        .priority-item {{
+            background: rgba(0, 255, 136, 0.1);
+            border-radius: 10px;
+            padding: 12px;
+            text-align: center;
+            border: 1px solid rgba(0, 255, 136, 0.3);
+        }}
+        
+        .priority-label {{
+            font-size: 0.8em;
+            color: #cccccc;
+            margin-bottom: 5px;
+        }}
+        
+        .priority-count {{
+            font-size: 1.4em;
+            color: #00ff88;
+            font-weight: bold;
+        }}
+        
+        .priority-avg {{
+            font-size: 0.8em;
+            color: #ffaa00;
+            margin-top: 2px;
+        }}
+        
+        .auto-refresh {{
+            position: fixed;
+            top: 20px;
+            right: 20px;
+            background: rgba(0, 255, 136, 0.2);
+            border: 1px solid #00ff88;
+            border-radius: 20px;
+            padding: 8px 15px;
+            color: #00ff88;
+            font-size: 0.9em;
+            z-index: 1000;
+        }}
+        
+        .connection-status {{
+            position: fixed;
+            bottom: 20px;
+            right: 20px;
+            padding: 10px 15px;
+            border-radius: 20px;
+            font-size: 0.9em;
+            font-weight: bold;
+            z-index: 1000;
+        }}
+        
+        .connected {{
+            background: rgba(0, 255, 136, 0.2);
+            border: 1px solid #00ff88;
+            color: #00ff88;
+        }}
+        
+        .footer {{
+            text-align: center;
+            margin-top: 40px;
+            padding: 20px;
+            color: #888;
+            border-top: 1px solid rgba(255, 255, 255, 0.1);
+        }}
+        
+        @media (max-width: 1200px) {{
+            .pipeline-flow {{
+                justify-content: center;
+            }}
+            
+            .pipeline-arrow {{
+                display: none;
+            }}
+        }}
+        
+        @media (max-width: 768px) {{
+            .dashboard-grid {{
+                grid-template-columns: 1fr;
+            }}
+            
+            .header h1 {{
+                font-size: 2.2em;
+            }}
+            
+            .pipeline-flow {{
+                flex-direction: column;
+            }}
+            
+            .priority-grid {{
+                grid-template-columns: 1fr;
+            }}
+        }}
+    </style>
+</head>
+<body>
+    <div class="auto-refresh" id="refresh-indicator">
+        🔄 자동 새로고침: {self.config_dash["refresh_interval"]}초
+    </div>
+    
+    <div class="connection-status connected" id="connection-status">
+        <span class="status-indicator status-healthy"></span>실시간 연결
+    </div>
+    
+    <div class="header">
+        <h1>🚀 Phoenix 95 V4 Ultimate</h1>
+        <div class="phoenix-badge">🔥 AI-Powered Trading Pipeline 🔥</div>
+        <h2>📱 통합 알림 허브 & 파이프라인 모니터링</h2>
+        <p><span class="status-indicator status-healthy"></span>포트 8103 | 실시간 모니터링 및 스마트 알림</p>
+        <p>마지막 업데이트: <span id="last-update">{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</span></p>
+    </div>
+    
+    <!-- Phoenix95 파이프라인 시각화 -->
+    <div class="pipeline-container">
+        <div class="pipeline-title">
+            <span>🔄</span>
+            Phoenix95 AI Trading Pipeline
+            <span>⚡</span>
+        </div>
+        
+        <div class="pipeline-flow">
+            <div class="pipeline-step {'healthy' if pipeline_stats['pipeline_status'].get('webhook_server', {}).get('status') == 'healthy' else 'warning'}">
+                <div class="step-icon">📡</div>
+                <div class="step-name">Webhook Server</div>
+                <div class="step-status status-{'healthy' if pipeline_stats['pipeline_status'].get('webhook_server', {}).get('status') == 'healthy' else 'warning'}">
+                    {pipeline_stats['pipeline_status'].get('webhook_server', {}).get('status', 'UNKNOWN').upper()}
+                </div>
+                <div class="step-detail">신호 수신</div>
+            </div>
+            
+            <div class="pipeline-arrow">→</div>
+            
+            <div class="pipeline-step {'healthy' if pipeline_stats['pipeline_status'].get('brain_service', {}).get('status') == 'healthy' else 'warning'}">
+                <div class="step-icon">🧠</div>
+                <div class="step-name">Phoenix95 Brain</div>
+                <div class="step-status status-{'healthy' if pipeline_stats['pipeline_status'].get('brain_service', {}).get('status') == 'healthy' else 'warning'}">
+                    {pipeline_stats['pipeline_status'].get('brain_service', {}).get('status', 'UNKNOWN').upper()}
+                </div>
+                <div class="step-detail">AI 분석 & 95점 평가</div>
+            </div>
+            
+            <div class="pipeline-arrow">→</div>
+            
+            <div class="pipeline-step {'healthy' if pipeline_stats['pipeline_status'].get('risk_service', {}).get('status') == 'healthy' else 'warning'}">
+                <div class="step-icon">🛡️</div>
+                <div class="step-name">Risk Guard</div>
+                <div class="step-status status-{'healthy' if pipeline_stats['pipeline_status'].get('risk_service', {}).get('status') == 'healthy' else 'warning'}">
+                    {pipeline_stats['pipeline_status'].get('risk_service', {}).get('status', 'UNKNOWN').upper()}
+                </div>
+                <div class="step-detail">Kelly Criterion 리스크</div>
+            </div>
+            
+            <div class="pipeline-arrow">→</div>
+            
+            <div class="pipeline-step {'healthy' if pipeline_stats['pipeline_status'].get('execute_service', {}).get('status') == 'healthy' else 'warning'}">
+                <div class="step-icon">⚡</div>
+                <div class="step-name">Trade Execute</div>
+                <div class="step-status status-{'healthy' if pipeline_stats['pipeline_status'].get('execute_service', {}).get('status') == 'healthy' else 'warning'}">
+                    {pipeline_stats['pipeline_status'].get('execute_service', {}).get('status', 'UNKNOWN').upper()}
+                </div>
+                <div class="step-detail">{pipeline_stats['pipeline_status'].get('execute_service', {}).get('active_positions', 0)}개 활성 포지션</div>
+            </div>
+            
+            <div class="pipeline-arrow">→</div>
+            
+            <div class="pipeline-step healthy">
+                <div class="step-icon">📱</div>
+                <div class="step-name">Notify Hub</div>
+                <div class="step-status status-healthy">HEALTHY</div>
+                <div class="step-detail">스마트 알림</div>
+            </div>
+        </div>
+        
+        <div class="data-flow-stats">
+            <div class="flow-item">
+                <div class="flow-label">총 처리 신호</div>
+                <div class="flow-value">{pipeline_stats['pipeline_metrics']['total_signals_processed']}개</div>
+            </div>
+            <div class="flow-item">
+                <div class="flow-label">성공 실행</div>
+                <div class="flow-value">{pipeline_stats['pipeline_metrics']['successful_executions']}개</div>
+            </div>
+            <div class="flow-item">
+                <div class="flow-label">파이프라인 성공률</div>
+                <div class="flow-value">{(pipeline_stats['pipeline_metrics']['successful_executions'] / max(pipeline_stats['pipeline_metrics']['total_signals_processed'], 1)) * 100:.1f}%</div>
+            </div>
+            <div class="flow-item">
+                <div class="flow-label">가동 시간</div>
+                <div class="flow-value">{pipeline_stats.get('uptime_hours', 0):.1f}시간</div>
+            </div>
+        </div>
+    </div>
+    
+    <div class="dashboard-grid">
+        <!-- Phoenix95 스마트 우선순위 통계 -->
+        <div class="card">
+            <div class="card-title">
+                <span class="card-icon">🎯</span>
+                Phoenix95 스마트 우선순위
+            </div>
+            <div class="metric-item">
+                <span class="metric-label">스마트 우선순위 사용:</span>
+                <span class="metric-value">{telegram_stats['stats']['smart_priority_used']:,}회</span>
+            </div>
+            <div class="metric-item">
+                <span class="metric-label">즉시 전송:</span>
+                <span class="metric-value">{telegram_stats['stats']['immediate_sent']:,}개</span>
+            </div>
+            <div class="metric-item">
+                <span class="metric-label">배치 전송:</span>
+                <span class="metric-value">{telegram_stats['stats']['batch_sent']:,}개</span>
+            </div>
+            
+            <div class="priority-grid">
+                <div class="priority-item">
+                    <div class="priority-label">CRITICAL</div>
+                    <div class="priority-count">{telegram_stats['priority_stats']['CRITICAL']['count']}</div>
+                    <div class="priority-avg">평균: {telegram_stats['priority_stats']['CRITICAL']['avg_phoenix_score']:.1f}점</div>
+                </div>
+                <div class="priority-item">
+                    <div class="priority-label">HIGH</div>
+                    <div class="priority-count">{telegram_stats['priority_stats']['HIGH']['count']}</div>
+                    <div class="priority-avg">평균: {telegram_stats['priority_stats']['HIGH']['avg_phoenix_score']:.1f}점</div>
+                </div>
+                <div class="priority-item">
+                    <div class="priority-label">MEDIUM</div>
+                    <div class="priority-count">{telegram_stats['priority_stats']['MEDIUM']['count']}</div>
+                    <div class="priority-avg">평균: {telegram_stats['priority_stats']['MEDIUM']['avg_phoenix_score']:.1f}점</div>
+                </div>
+                <div class="priority-item">
+                    <div class="priority-label">LOW</div>
+                    <div class="priority-count">{telegram_stats['priority_stats']['LOW']['count']}</div>
+                    <div class="priority-avg">평균: {telegram_stats['priority_stats']['LOW']['avg_phoenix_score']:.1f}점</div>
+                </div>
+            </div>
+        </div>
+        
+        <!-- 향상된 텔레그램 통계 -->
+        <div class="card">
+            <div class="card-title">
+                <span class="card-icon">📱</span>
+                향상된 텔레그램 알림
+            </div>
+            <div class="metric-item">
+                <span class="metric-label">총 전송:</span>
+                <span class="metric-value">{telegram_stats['stats']['total_sent']:,}개</span>
+            </div>
+            <div class="metric-item">
+                <span class="metric-label">성공 전송:</span>
+                <span class="metric-value">{telegram_stats['stats']['successful_sent']:,}개</span>
+            </div>
+            <div class="metric-item">
+                <span class="metric-label">실패 전송:</span>
+                <span class="metric-value {'warning' if telegram_stats['stats']['failed_sent'] > 0 else ''}">{telegram_stats['stats']['failed_sent']:,}개</span>
+            </div>
+            <div class="metric-item">
+                <span class="metric-label">속도 제한:</span>
+                <span class="metric-value {'warning' if telegram_stats['stats']['rate_limited'] > 0 else ''}">{telegram_stats['stats']['rate_limited']:,}회</span>
+            </div>
+            <div class="metric-item">
+                <span class="metric-label">큐 오버플로우:</span>
+                <span class="metric-value {'warning' if telegram_stats['stats']['queue_overflow'] > 0 else ''}">{telegram_stats['stats']['queue_overflow']:,}회</span>
+            </div>
+            <div class="metric-item">
+                <span class="metric-label">평균 응답시간:</span>
+                <span class="metric-value">{telegram_stats['stats']['avg_response_time']:.0f}ms</span>
+            </div>
+        </div>
+        
+        <!-- 큐 상태 (일반 + 배치) -->
+        <div class="card">
+            <div class="card-title">
+                <span class="card-icon">📬</span>
+                통합 메시지 큐 상태
+            </div>
+            <div class="metric-item">
+                <span class="metric-label">일반 큐 대기:</span>
+                <span class="metric-value">{telegram_stats['total_queue_size']:,}개</span>
+            </div>
+            <div class="metric-item">
+                <span class="metric-label">배치 큐 대기:</span>
+                <span class="metric-value">{telegram_stats['total_batch_size']:,}개</span>
+            </div>
+            
+            <div class="priority-grid">
+                <div class="priority-item">
+                    <div class="priority-label">CRITICAL 큐</div>
+                    <div class="priority-count">{telegram_stats['queue_sizes']['CRITICAL']}</div>
+                </div>
+                <div class="priority-item">
+                    <div class="priority-label">HIGH 큐</div>
+                    <div class="priority-count">{telegram_stats['queue_sizes']['HIGH']}</div>
+                </div>
+                <div class="priority-item">
+                    <div class="priority-label">MEDIUM 큐</div>
+                    <div class="priority-count">{telegram_stats['queue_sizes']['MEDIUM']}</div>
+                </div>
+                <div class="priority-item">
+                    <div class="priority-label">LOW 큐</div>
+                    <div class="priority-count">{telegram_stats['queue_sizes']['LOW']}</div>
+                </div>
+            </div>
+        </div>
+        
+        <!-- 통합 시스템 성능 -->
+        <div class="card">
+            <div class="card-title">
+                <span class="card-icon">📊</span>
+                통합 시스템 성능
+            </div>
+            <div class="metric-item">
+                <span class="metric-label">CPU 사용률:</span>
+                <span class="metric-value {'warning' if monitoring_stats.get('system_metrics', {}).get('avg_cpu_percent', 0) > 70 else ''}">{monitoring_stats.get('system_metrics', {}).get('avg_cpu_percent', 0):.1f}%</span>
+            </div>
+            <div class="metric-item">
+                <span class="metric-label">메모리 사용률:</span>
+                <span class="metric-value {'warning' if monitoring_stats.get('system_metrics', {}).get('avg_memory_percent', 0) > 80 else ''}">{monitoring_stats.get('system_metrics', {}).get('avg_memory_percent', 0):.1f}%</span>
+            </div>
+            <div class="metric-item">
+                <span class="metric-label">디스크 사용률:</span>
+                <span class="metric-value {'warning' if monitoring_stats.get('system_metrics', {}).get('avg_disk_percent', 0) > 85 else ''}">{monitoring_stats.get('system_metrics', {}).get('avg_disk_percent', 0):.1f}%</span>
+            </div>
+            <div class="metric-item">
+                <span class="metric-label">활성 스레드:</span>
+                <span class="metric-value">{monitoring_stats.get('system_metrics', {}).get('thread_count', 0)}개</span>
+            </div>
+            <div class="metric-item">
+                <span class="metric-label">가동 시간:</span>
+                <span class="metric-value">{str(timedelta(seconds=int(monitoring_stats.get('uptime_seconds', 0))))}</span>
+            </div>
+        </div>
+        
+        <!-- 파이프라인 데이터 흐름 -->
+        <div class="card">
+            <div class="card-title">
+                <span class="card-icon">🌊</span>
+                데이터 흐름 통계
+            </div>
+            {''.join([f'''
+            <div class="metric-item">
+                <span class="metric-label">{flow_name.replace('_', ' ').replace('to', '→').title()}:</span>
+                <span class="metric-value">{flow_data['count']}개 처리</span>
+            </div>
+            ''' for flow_name, flow_data in pipeline_stats['data_flow'].items()])}
+            
+            <div class="metric-item">
+                <span class="metric-label">마지막 신호:</span>
+                <span class="metric-value">{datetime.fromtimestamp(max([flow.get('last_flow', 0) for flow in pipeline_stats['data_flow'].values()], default=0)).strftime('%H:%M:%S') if max([flow.get('last_flow', 0) for flow in pipeline_stats['data_flow'].values()], default=0) > 0 else 'N/A'}</span>
+            </div>
+        </div>
+        
+        <!-- NOTIFY 서비스 정보 -->
+        <div class="card">
+            <div class="card-title">
+                <span class="card-icon">🏠</span>
+                NOTIFY 허브 정보
+            </div>
+            <div class="metric-item">
+                <span class="metric-label">버전:</span>
+                <span class="metric-value">V4 Ultimate (Phoenix95 통합)</span>
+            </div>
+            <div class="metric-item">
+                <span class="metric-label">포트:</span>
+                <span class="metric-value">8103</span>
+            </div>
+            <div class="metric-item">
+                <span class="metric-label">성능 최적화:</span>
+                <span class="metric-value">{'✅ uvloop' if UVLOOP_AVAILABLE else '❌ uvloop 없음'}</span>
+            </div>
+            <div class="metric-item">
+                <span class="metric-label">WebSocket 연결:</span>
+                <span class="metric-value" id="active-connections">{len(self.active_connections)}개</span>
+            </div>
+            <div class="metric-item">
+                <span class="metric-label">차트 지원:</span>
+                <span class="metric-value">{'✅ 활성' if CHART_AVAILABLE else '❌ 비활성 (matplotlib 필요)'}</span>
+            </div>
+            <div class="metric-item">
+                <span class="metric-label">Redis:</span>
+                <span class="metric-value">{'✅ 연결' if REDIS_AVAILABLE else '❌ 비활성'}</span>
+            </div>
+            <div class="metric-item">
+                <span class="metric-label">PostgreSQL:</span>
+                <span class="metric-value">{'✅ 연결' if POSTGRES_AVAILABLE else '❌ 비활성'}</span>
+            </div>
+        </div>
+    </div>
+    
+    <div class="footer">
+        <p><strong>🚀 Phoenix 95 V4 Ultimate - 통합 알림 허브</strong></p>
+        <p>🧠 Phoenix95 AI 분석 | 🛡️ Kelly Criterion 리스크 | ⚡ 스마트 실행 | 📱 인텔리전트 알림</p>
+        <p>포트 8103 | 개발: Phoenix 95 Team | 버전: V4-Ultimate-Integrated</p>
+        <p>🎯 스마트 우선순위 | 🔄 실시간 파이프라인 | ⚡ uvloop 최적화</p>
+    </div>
+    
+    <script>
+        // 향상된 자동 새로고침
+        let refreshInterval = {self.config_dash["refresh_interval"]} * 1000;
+        let refreshTimer;
+        
+        function startAutoRefresh() {{
+            refreshTimer = setInterval(() => {{
+                // 부드러운 새로고침을 위한 페이드 효과
+                document.body.style.opacity = '0.8';
+                setTimeout(() => {{
+                    location.reload();
+                }}, 200);
+            }}, refreshInterval);
+        }}
+        
+        function updateConnectionStatus() {{
+            const statusEl = document.getElementById('connection-status');
+            const connectionsEl = document.getElementById('active-connections');
+            
+            // WebSocket 연결 수 업데이트 (실제로는 서버에서 받아와야 함)
+            statusEl.innerHTML = '<span class="status-indicator status-healthy"></span>실시간 연결 활성';
+        }}
+        
+        // 페이지 로드 시 초기화
+        document.addEventListener('DOMContentLoaded', function() {{
+            startAutoRefresh();
+            updateConnectionStatus();
+            
+            console.log('🚀 Phoenix 95 V4 Ultimate 통합 대시보드 로드 완료');
+            console.log('📊 파이프라인 시각화 활성화');
+            console.log('🎯 스마트 우선순위 시스템 가동');
+        }});
+        
+        // 페이지 언로드 시 정리
+        window.addEventListener('beforeunload', function() {{
+            if (refreshTimer) {{
+                clearInterval(refreshTimer);
+            }}
+        }});
+        
+        // 파이프라인 상태 애니메이션
+        document.querySelectorAll('.pipeline-step').forEach(step => {{
+            step.addEventListener('mouseenter', function() {{
+                this.style.transform = 'scale(1.05)';
+            }});
+            
+            step.addEventListener('mouseleave', function() {{
+                this.style.transform = 'scale(1)';
+            }});
+        }});
+    </script>
+</body>
+</html>
+        """
+    
+    # 기존 WebSocket 메소드들 유지
+    async def websocket_endpoint(self, websocket: WebSocket):
+        """WebSocket 엔드포인트 (파이프라인 정보 포함)"""
+        await websocket.accept()
+        self.active_connections.append(websocket)
+        
+        try:
+            while True:
+                # 실시간 데이터 전송 (파이프라인 정보 포함)
+                pipeline_stats = self.pipeline.get_pipeline_stats()
+                telegram_stats = self.telegram.get_notification_stats()
+                
+                stats_data = {
+                    "type": "stats_update",
+                    "timestamp": time.time(),
+                    "stats": {
+                        "active_connections": len(self.active_connections),
+                        "pipeline_health": sum(1 for status in pipeline_stats["pipeline_status"].values() 
+                                             if status["status"] == "healthy"),
+                        "total_services": len(pipeline_stats["pipeline_status"]),
+                        "queue_size": telegram_stats["total_queue_size"],
+                        "batch_size": telegram_stats["total_batch_size"],
+                        "immediate_sent": telegram_stats["stats"]["immediate_sent"],
+                        "batch_sent": telegram_stats["stats"]["batch_sent"]
+                    }
+                }
+                
+                await websocket.send_text(json.dumps(stats_data))
+                await asyncio.sleep(self.config_dash["refresh_interval"])
+                
+        except WebSocketDisconnect:
+            pass
+        finally:
+            if websocket in self.active_connections:
+                self.active_connections.remove(websocket)
+    
+    async def broadcast_to_websockets(self, message: Dict):
+        """모든 WebSocket 연결에 메시지 브로드캐스트 (기본 로직 유지)"""
+        if not self.active_connections:
+            return
+        
+        disconnected = []
+        message_text = json.dumps(message)
+        
+        for websocket in self.active_connections:
+            try:
+                await websocket.send_text(message_text)
+            except:
+                disconnected.append(websocket)
+        
+        # 연결 끊어진 소켓 제거
+        for websocket in disconnected:
+            self.active_connections.remove(websocket)
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#                          🚀 통합 NOTIFY 서비스 메인 애플리케이션
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class IntegratedNotifyServiceApp:
+    """Phoenix 95 V4 통합 NOTIFY 서비스 메인 애플리케이션"""
+    
+    def __init__(self):
+        # FastAPI 앱 생성
+        self.app = FastAPI(
+            title="Phoenix 95 V4 Ultimate - 통합 NOTIFY Service",
+            description="🚀 Phoenix95 기반 통합 알림 허브: 스마트 우선순위, 파이프라인 모니터링, 실시간 대시보드",
+            version="4.0.0-ultimate-integrated",
+            docs_url="/docs",
+            redoc_url="/redoc"
+        )
+        
+        # CORS 미들웨어
+        self.app.add_middleware(
+            CORSMiddleware,
+            allow_origins=["*"],
+            allow_credentials=True,
+            allow_methods=["*"],
+            allow_headers=["*"],
+        )
+        
+        # 컴포넌트 초기화
+        self.telegram_manager = EnhancedTelegramNotificationManager()
+        self.pipeline_monitor = PipelineMonitor(self.telegram_manager)
+        self.performance_monitor = EnhancedPerformanceMonitor(self.telegram_manager, self.pipeline_monitor)
+        self.dashboard = EnhancedRealTimeDashboard(self.telegram_manager, self.performance_monitor, self.pipeline_monitor)
+        
+        # 백그라운드 태스크
+        self.background_tasks = []
+        
+        # 서비스 통계
+        self.service_stats = {
+            "start_time": time.time(),
+            "total_requests": 0,
+            "total_notifications": 0,
+            "total_alerts": 0,
+            "phoenix95_notifications": 0,
+            "smart_priority_used": 0,
+            "pipeline_alerts": 0,
+            "uptime_seconds": 0
+        }
+        
+        # 라우트 설정
+        self._setup_enhanced_routes()
+        
+        logging.info("🚀 통합 NOTIFY 서비스 애플리케이션 초기화 완료")
+    
+    def _setup_enhanced_routes(self):
+        """향상된 API 라우트 설정"""
+        
+        @self.app.on_event("startup")
+        async def startup_event():
+            """서비스 시작 시 실행"""
+            await self._enhanced_startup_sequence()
+        
+        @self.app.on_event("shutdown")
+        async def shutdown_event():
+            """서비스 종료 시 실행"""
+            await self._enhanced_shutdown_sequence()
+        
+        @self.app.get("/", response_class=HTMLResponse)
+        async def enhanced_dashboard_home():
+            """향상된 메인 대시보드"""
+            try:
+                return self.dashboard.generate_enhanced_dashboard_html()
+            except Exception as e:
+                logging.error(f"🌐 향상된 대시보드 생성 실패: {e}")
+                return HTMLResponse(f"<h1>대시보드 오류</h1><p>{str(e)}</p>", status_code=500)
+        
+        @self.app.get("/health")
+        async def enhanced_health_check():
+            """향상된 헬스체크"""
+            uptime = time.time() - self.service_stats["start_time"]
+            pipeline_stats = self.pipeline_monitor.get_pipeline_stats()
+            telegram_stats = self.telegram_manager.get_notification_stats()
+            
+            return {
+                "status": "healthy",
+                "service": "NOTIFY-INTEGRATED",
+                "port": config.DASHBOARD["port"],
+                "version": "V4-Ultimate-Integrated",
+                "uptime_seconds": uptime,
+                "uptime_formatted": str(timedelta(seconds=int(uptime))),
+                "features": {
+                    "phoenix95_integration": True,
+                    "smart_priority": True,
+                    "pipeline_monitoring": True,
+                    "enhanced_dashboard": True,
+                    "uvloop_optimization": UVLOOP_AVAILABLE,
+                    "telegram_enabled": config.TELEGRAM["enabled"],
+                    "websocket_enabled": config.DASHBOARD["enable_websocket"],
+                    "chart_available": CHART_AVAILABLE,
+                    "redis_available": REDIS_AVAILABLE,
+                    "postgres_available": POSTGRES_AVAILABLE
+                },
+                "statistics": {
+                    "active_websocket_connections": len(self.dashboard.active_connections),
+                    "background_tasks": len(self.background_tasks),
+                    "phoenix95_notifications": self.service_stats["phoenix95_notifications"],
+                    "smart_priority_used": self.service_stats["smart_priority_used"],
+                    "pipeline_health": f"{sum(1 for status in pipeline_stats['pipeline_status'].values() if status['status'] == 'healthy')}/{len(pipeline_stats['pipeline_status'])}",
+                    "telegram_success_rate": f"{(telegram_stats['stats']['successful_sent'] / max(telegram_stats['stats']['total_sent'], 1)) * 100:.1f}%"
+                },
+                "timestamp": datetime.now().isoformat()
+            }
+        
+        @self.app.websocket("/ws")
+        async def websocket_endpoint(websocket: WebSocket):
+            """향상된 WebSocket 엔드포인트"""
+            if config.DASHBOARD["enable_websocket"]:
+                await self.dashboard.websocket_endpoint(websocket)
+            else:
+                await websocket.close(code=1003, reason="WebSocket disabled")
+        
+        # ═══════════════════════════════════════════════════════════════════════
+        #                          🎯 Phoenix95 전용 API 엔드포인트
+        # ═══════════════════════════════════════════════════════════════════════
+        
+        @self.app.post("/api/notification/brain")
+        async def receive_brain_notification(request: Request):
+            """Phoenix95 Brain Service 전용 알림 API"""
+            try:
+                data = await request.json()
+                
+                # 통계 업데이트
+                self.service_stats["total_requests"] += 1
+                self.service_stats["phoenix95_notifications"] += 1
+                
+                # 데이터 흐름 기록
+                self.pipeline_monitor.record_data_flow("brain_to_risk", True)
+                
+                # Phoenix95 Brain 알림 전송
+                await self.telegram_manager.send_phoenix95_brain_notification(data)
+                
+                return {
+                    "status": "success",
+                    "service": "notify_integrated",
+                    "type": "phoenix95_brain",
+                    "phoenix95_score": data.get("phoenix_analysis", {}).get("phoenix_score", 0),
+                    "smart_priority_applied": True,
+                    "timestamp": time.time()
+                }
+                
+            except Exception as e:
+                logging.error(f"📱 Phoenix95 Brain 알림 API 오류: {e}")
+                return {"status": "error", "error": str(e), "timestamp": time.time()}
+        
+        @self.app.post("/api/notification/risk")
+        async def receive_risk_notification(request: Request):
+            """Risk Service 전용 알림 API"""
+            try:
+                data = await request.json()
+                
+                # 통계 업데이트
+                self.service_stats["total_requests"] += 1
+                self.service_stats["total_notifications"] += 1
+                
+                # 데이터 흐름 기록
+                approved = data.get("approved", False)
+                if approved:
+                    self.pipeline_monitor.record_data_flow("risk_to_execute", True)
+                    self.pipeline_monitor.record_signal_processing(True)
+                else:
+                    self.pipeline_monitor.record_signal_processing(False)
+                
+                # Risk Service 결정 알림 전송
+                await self.telegram_manager.send_risk_service_decision(data)
+                
+                return {
+                    "status": "success",
+                    "service": "notify_integrated",
+                    "type": "risk_decision",
+                    "approved": approved,
+                    "timestamp": time.time()
+                }
+                
+            except Exception as e:
+                logging.error(f"📱 Risk Service 알림 API 오류: {e}")
+                return {"status": "error", "error": str(e), "timestamp": time.time()}
+        
+        @self.app.post("/api/notification/execution")
+        async def receive_execution_notification(request: Request):
+            """Execute Service 전용 알림 API"""
+            try:
+                data = await request.json()
+                
+                # 통계 업데이트
+                self.service_stats["total_requests"] += 1
+                self.service_stats["total_notifications"] += 1
+                
+                # 데이터 흐름 기록
+                execution_result = data.get("execution_result", {})
+                success = execution_result.get("status") == "SUCCESS"
+                
+                self.pipeline_monitor.record_data_flow("execute_to_notify", success)
+                self.pipeline_monitor.record_signal_processing(success)
+                
+                # Execution 결과 알림 전송
+                await self.telegram_manager.send_execution_result(data)
+                
+                return {
+                    "status": "success",
+                    "service": "notify_integrated",
+                    "type": "trade_execution",
+                    "execution_success": success,
+                    "timestamp": time.time()
+                }
+                
+            except Exception as e:
+                logging.error(f"📱 Execute Service 알림 API 오류: {e}")
+                return {"status": "error", "error": str(e), "timestamp": time.time()}
+        
+        # ═══════════════════════════════════════════════════════════════════════
+        #                          📱 기존 호환 API (레거시 지원)
+        # ═══════════════════════════════════════════════════════════════════════
+        
+        @self.app.post("/api/notification/trade")
+        async def send_trade_notification(trade_data: dict):
+            """거래 알림 전송 (레거시 호환)"""
+            try:
+                self.service_stats["total_requests"] += 1
+                self.service_stats["total_notifications"] += 1
+                
+                await self.telegram_manager.send_trade_notification(trade_data)
+                
+                return {
+                    "status": "success",
+                    "message": "거래 알림 전송 완료",
+                    "legacy_compatibility": True,
+                    "timestamp": datetime.now().isoformat()
+                }
+            except Exception as e:
+                logging.error(f"📱 거래 알림 API 오류: {e}")
+                raise HTTPException(status_code=500, detail=str(e))
+
+        @self.app.post("/api/notification/position")
+        async def send_position_update(position_data: dict):
+            """포지션 업데이트 알림 (레거시 호환)"""
+            try:
+                self.service_stats["total_requests"] += 1
+                self.service_stats["total_notifications"] += 1
+                
+                # 레거시 데이터를 새 형식으로 변환
+                execution_data = {
+                    "execution_result": {
+                        "status": "SUCCESS",
+                        "position": position_data
+                    },
+                    "signal": position_data
+                }
+                
+                await self.telegram_manager.send_execution_result(execution_data)
+                
+                return {
+                    "status": "success",
+                    "message": "포지션 알림 전송 완료",
+                    "legacy_compatibility": True,
+                    "timestamp": datetime.now().isoformat()
+                }
+            except Exception as e:
+                logging.error(f"📱 포지션 알림 API 오류: {e}")
+                raise HTTPException(status_code=500, detail=str(e))
+        
+        @self.app.post("/api/legacy/notification/risk")
+        async def send_risk_warning(risk_data: dict):
+            """리스크 경고 알림 (레거시 호환)"""
+            try:
+                self.service_stats["total_requests"] += 1
+                self.service_stats["total_alerts"] += 1
+                
+                # 레거시 형식을 새 형식으로 변환
+                risk_decision_data = {
+                    "approved": False,
+                    "signal_data": risk_data,
+                    "phoenix_analysis": {},
+                    "reason": risk_data.get("details", "리스크 경고"),
+                    "risk_level": risk_data.get("risk_level", "HIGH")
+                }
+                
+                await self.telegram_manager.send_risk_service_decision(risk_decision_data)
+                
+                return {
+                    "status": "success",
+                    "message": "리스크 경고 전송 완료",
+                    "legacy_compatibility": True,
+                    "timestamp": datetime.now().isoformat()
+                }
+            except Exception as e:
+                logging.error(f"📱 리스크 알림 API 오류: {e}")
+                raise HTTPException(status_code=500, detail=str(e))
+
+        @self.app.post("/api/notification/system")
+        async def send_system_alert(alert_data: dict):
+            """시스템 알림 (기존 호환성)"""
+            try:
+                self.service_stats["total_requests"] += 1
+                self.service_stats["total_alerts"] += 1
+                
+                await self.telegram_manager.send_system_alert(alert_data)
+                
+                return {
+                    "status": "success",
+                    "message": "시스템 알림 전송 완료",
+                    "timestamp": datetime.now().isoformat()
+                }
+            except Exception as e:
+                logging.error(f"📱 시스템 알림 API 오류: {e}")
+                raise HTTPException(status_code=500, detail=str(e))
+        
+        @self.app.post("/api/notification/liquidation")
+        async def send_liquidation_warning(liquidation_data: dict):
+            """청산 위험 경고 (기존 호환성)"""
+            try:
+                self.service_stats["total_requests"] += 1
+                self.service_stats["total_alerts"] += 1
+                
+                await self.telegram_manager.send_liquidation_warning(liquidation_data)
+                
+                return {
+                    "status": "success",
+                    "message": "청산 경고 전송 완료",
+                    "timestamp": datetime.now().isoformat()
+                }
+            except Exception as e:
+                logging.error(f"📱 청산 경고 API 오류: {e}")
+                raise HTTPException(status_code=500, detail=str(e))
+        
+        # ═══════════════════════════════════════════════════════════════════════
+        #                          📊 통합 통계 및 관리 API
+        # ═══════════════════════════════════════════════════════════════════════
+        
+        @self.app.get("/api/stats/comprehensive")
+        async def get_comprehensive_stats():
+            """종합 통계 조회"""
+            try:
+                self.service_stats["uptime_seconds"] = time.time() - self.service_stats["start_time"]
+                
+                telegram_stats = self.telegram_manager.get_notification_stats()
+                monitoring_stats = self.performance_monitor.get_monitoring_stats()
+                pipeline_stats = self.pipeline_monitor.get_pipeline_stats()
+                
+                return {
+                    "service_stats": self.service_stats,
+                    "telegram_stats": telegram_stats,
+                    "monitoring_stats": monitoring_stats,
+                    "pipeline_stats": pipeline_stats,
+                    "integration_stats": {
+                        "phoenix95_notifications": self.service_stats["phoenix95_notifications"],
+                        "smart_priority_usage": telegram_stats["stats"]["smart_priority_used"],
+                        "immediate_notifications": telegram_stats["stats"]["immediate_sent"],
+                        "batch_notifications": telegram_stats["stats"]["batch_sent"],
+                        "pipeline_health_score": (sum(1 for status in pipeline_stats["pipeline_status"].values() 
+                                                    if status["status"] == "healthy") / 
+                                                len(pipeline_stats["pipeline_status"]) * 100) if pipeline_stats["pipeline_status"] else 0,
+                        "overall_success_rate": ((telegram_stats["stats"]["successful_sent"] / 
+                                               max(telegram_stats["stats"]["total_sent"], 1)) * 100)
+                    },
+                    "performance_optimization": {
+                        "uvloop_enabled": UVLOOP_AVAILABLE,
+                        "chart_support": CHART_AVAILABLE,
+                        "redis_support": REDIS_AVAILABLE,
+                        "postgres_support": POSTGRES_AVAILABLE,
+                        "websocket_connections": len(self.dashboard.active_connections),
+                        "background_tasks": len(self.background_tasks)
+                    },
+                    "timestamp": datetime.now().isoformat()
+                }
+            except Exception as e:
+                logging.error(f"📊 종합 통계 조회 API 오류: {e}")
+                raise HTTPException(status_code=500, detail=str(e))
+        
+        @self.app.get("/api/stats")
+        async def get_service_stats():
+            """기본 서비스 통계 조회 (기존 호환성)"""
+            try:
+                # get_comprehensive_stats() 함수 호출 대신 직접 구현
+                self.service_stats["uptime_seconds"] = time.time() - self.service_stats["start_time"]
+                
+                telegram_stats = self.telegram_manager.get_notification_stats()
+                monitoring_stats = self.performance_monitor.get_monitoring_stats()
+                pipeline_stats = self.pipeline_monitor.get_pipeline_stats()
+                
+                return {
+                    "service_stats": self.service_stats,
+                    "telegram_stats": telegram_stats,
+                    "monitoring_stats": monitoring_stats,
+                    "pipeline_stats": pipeline_stats,
+                    "integration_stats": {
+                        "phoenix95_notifications": self.service_stats["phoenix95_notifications"],
+                        "smart_priority_usage": telegram_stats["stats"]["smart_priority_used"],
+                        "immediate_notifications": telegram_stats["stats"]["immediate_sent"],
+                        "batch_notifications": telegram_stats["stats"]["batch_sent"],
+                        "pipeline_health_score": (sum(1 for status in pipeline_stats["pipeline_status"].values() 
+                                                    if status["status"] == "healthy") / 
+                                                len(pipeline_stats["pipeline_status"]) * 100) if pipeline_stats["pipeline_status"] else 0,
+                        "overall_success_rate": ((telegram_stats["stats"]["successful_sent"] / 
+                                               max(telegram_stats["stats"]["total_sent"], 1)) * 100)
+                    },
+                    "performance_optimization": {
+                        "uvloop_enabled": UVLOOP_AVAILABLE,
+                        "chart_support": CHART_AVAILABLE,
+                        "redis_support": REDIS_AVAILABLE,
+                        "postgres_support": POSTGRES_AVAILABLE,
+                        "websocket_connections": len(self.dashboard.active_connections),
+                        "background_tasks": len(self.background_tasks)
+                    },
+                    "timestamp": datetime.now().isoformat()
+                }
+            except Exception as e:
+                logging.error(f"📊 통계 조회 API 오류: {e}")
+                raise HTTPException(status_code=500, detail=str(e))
+        
+        @self.app.get("/api/pipeline/status")
+        async def get_pipeline_status():
+            """파이프라인 상태 조회"""
+            try:
+                pipeline_stats = self.pipeline_monitor.get_pipeline_stats()
+                
+                return {
+                    "pipeline_health": {
+                        "healthy_services": sum(1 for status in pipeline_stats["pipeline_status"].values() 
+                                              if status["status"] == "healthy"),
+                        "total_services": len(pipeline_stats["pipeline_status"]),
+                        "health_percentage": (sum(1 for status in pipeline_stats["pipeline_status"].values() 
+                                                if status["status"] == "healthy") / 
+                                            len(pipeline_stats["pipeline_status"]) * 100) if pipeline_stats["pipeline_status"] else 0
+                    },
+                    "data_flow": pipeline_stats["data_flow"],
+                    "pipeline_metrics": pipeline_stats["pipeline_metrics"],
+                    "service_status": pipeline_stats["pipeline_status"],
+                    "timestamp": datetime.now().isoformat()
+                }
+            except Exception as e:
+                logging.error(f"📊 파이프라인 상태 API 오류: {e}")
+                raise HTTPException(status_code=500, detail=str(e))
+        
+        @self.app.get("/api/priority/stats")
+        async def get_priority_stats():
+            """스마트 우선순위 통계 조회"""
+            try:
+                telegram_stats = self.telegram_manager.get_notification_stats()
+                priority_stats = telegram_stats["priority_stats"]
+                
+                return {
+                    "priority_statistics": priority_stats,
+                    "total_smart_priority_usage": telegram_stats["stats"]["smart_priority_used"],
+                    "immediate_vs_batch": {
+                        "immediate_sent": telegram_stats["stats"]["immediate_sent"],
+                        "batch_sent": telegram_stats["stats"]["batch_sent"],
+                        "immediate_percentage": (telegram_stats["stats"]["immediate_sent"] / 
+                                               max(telegram_stats["stats"]["immediate_sent"] + 
+                                                   telegram_stats["stats"]["batch_sent"], 1)) * 100
+                    },
+                    "queue_status": {
+                        "regular_queues": telegram_stats["queue_sizes"],
+                        "batch_queues": telegram_stats["batch_sizes"],
+                        "total_pending": telegram_stats["total_queue_size"] + telegram_stats["total_batch_size"]
+                    },
+                    "timestamp": datetime.now().isoformat()
+                }
+            except Exception as e:
+                logging.error(f"📊 우선순위 통계 API 오류: {e}")
+                raise HTTPException(status_code=500, detail=str(e))
+        
+        @self.app.get("/api/config/integrated")
+        async def get_integrated_config():
+            """통합 서비스 설정 조회"""
+            return {
+                "telegram_config": {
+                    "enabled": config.TELEGRAM["enabled"],
+                    "rate_limit": config.TELEGRAM["rate_limit"],
+                    "batch_size": config.TELEGRAM["batch_size"],
+                    "batch_interval": config.TELEGRAM["batch_interval"]
+                },
+                "dashboard_config": {
+                    "port": config.DASHBOARD["port"],
+                    "title": config.DASHBOARD["title"],
+                    "theme": config.DASHBOARD["theme"],
+                    "refresh_interval": config.DASHBOARD["refresh_interval"],
+                    "enable_charts": config.DASHBOARD["enable_charts"],
+                    "enable_websocket": config.DASHBOARD["enable_websocket"]
+                },
+                "services_config": config.SERVICES,
+                "smart_priority_config": config.SMART_PRIORITY,
+                "monitoring_config": {
+                    "metrics_interval": config.MONITORING["metrics_interval"],
+                    "alert_cooldown": config.MONITORING["alert_cooldown"],
+                    "pipeline_check_interval": config.MONITORING["pipeline_check_interval"],
+                    "performance_thresholds": config.MONITORING["performance_thresholds"]
+                },
+                "alerts_config": config.ALERTS,
+                "integration_features": {
+                    "phoenix95_integration": True,
+                    "smart_priority_system": True,
+                    "pipeline_monitoring": True,
+                    "enhanced_dashboard": True,
+                    "performance_optimization": UVLOOP_AVAILABLE
+                },
+                "dependencies": {
+                    "uvloop": UVLOOP_AVAILABLE,
+                    "matplotlib": CHART_AVAILABLE,
+                    "aioredis": REDIS_AVAILABLE,
+                    "asyncpg": POSTGRES_AVAILABLE
+                }
+            }
+        
+        # ═══════════════════════════════════════════════════════════════════════
+        #                          🧪 테스트 및 관리 API
+        # ═══════════════════════════════════════════════════════════════════════
+        
+        @self.app.post("/api/test/notification/phoenix95")
+        async def test_phoenix95_notification():
+            """Phoenix95 테스트 알림"""
+            try:
+                test_data = {
+                    "signal_data": {
+                        "symbol": "BTCUSDT",
+                        "action": "long"
+                    },
+                    "phoenix_analysis": {
+                        "phoenix_score": 92,
+                        "ai_confidence": 0.87,
+                        "leverage_optimization": {"recommended_leverage": 15},
+                        "kelly_criterion": {"kelly_fraction": 0.125},
+                        "position_sizing": {"recommended_size": 0.05},
+                        "backtest_performance": {"expected_return": "12.5%"},
+                        "risk_metrics": {"var": "2.3%"}
+                    }
+                }
+                
+                await self.telegram_manager.send_phoenix95_brain_notification(test_data)
+                
+                return {
+                    "status": "success",
+                    "message": "Phoenix95 테스트 알림 전송 완료",
+                    "phoenix_score": 92,
+                    "smart_priority_applied": True,
+                    "timestamp": datetime.now().isoformat()
+                }
+            except Exception as e:
+                logging.error(f"🧪 Phoenix95 테스트 알림 오류: {e}")
+                raise HTTPException(status_code=500, detail=str(e))
+        
+        @self.app.post("/api/test/notification/pipeline")
+        async def test_pipeline_notification():
+            """파이프라인 상태 테스트 알림"""
+            try:
+                pipeline_stats = self.pipeline_monitor.get_pipeline_stats()
+                await self.telegram_manager.send_pipeline_status_update(pipeline_stats)
+                
+                return {
+                    "status": "success",
+                    "message": "파이프라인 테스트 알림 전송 완료",
+                    "pipeline_health": f"{sum(1 for status in pipeline_stats['pipeline_status'].values() if status['status'] == 'healthy')}/{len(pipeline_stats['pipeline_status'])}",
+                    "timestamp": datetime.now().isoformat()
+                }
+            except Exception as e:
+                logging.error(f"🧪 파이프라인 테스트 알림 오류: {e}")
+                raise HTTPException(status_code=500, detail=str(e))
+        
+        @self.app.post("/api/test/notification/priority-summary")
+        async def test_priority_summary():
+            """우선순위 요약 테스트 알림"""
+            try:
+                await self.telegram_manager.send_smart_priority_summary()
+                
+                return {
+                    "status": "success",
+                    "message": "우선순위 요약 테스트 알림 전송 완료",
+                    "timestamp": datetime.now().isoformat()
+                }
+            except Exception as e:
+                logging.error(f"🧪 우선순위 요약 테스트 오류: {e}")
+                raise HTTPException(status_code=500, detail=str(e))
+        
+        @self.app.post("/api/test/notification")
+        async def test_notification():
+            """일반 테스트 알림 (기존 호환성)"""
+            try:
+                test_data = {
+                    "service": "통합 NOTIFY 테스트",
+                    "status": "테스트 실행",
+                    "message": "Phoenix95 V4 Ultimate 통합 알림 서비스 테스트입니다.",
+                    "cpu_percent": 45.2,
+                    "memory_percent": 62.8,
+                    "active_positions": 3
+                }
+                
+                await self.telegram_manager.send_system_alert(test_data, "LOW")
+                
+                return {
+                    "status": "success",
+                    "message": "통합 테스트 알림 전송 완료",
+                    "timestamp": datetime.now().isoformat()
+                }
+            except Exception as e:
+                logging.error(f"🧪 테스트 알림 오류: {e}")
+                raise HTTPException(status_code=500, detail=str(e))
+        
+        @self.app.post("/api/admin/restart-pipeline-monitoring")
+        async def restart_pipeline_monitoring():
+            """파이프라인 모니터링 재시작"""
+            try:
+                # 기존 태스크 정리 후 재시작 (구현 복잡성으로 인해 간단히 상태 리셋)
+                self.pipeline_monitor.pipeline_metrics["total_signals_processed"] = 0
+                self.pipeline_monitor.pipeline_metrics["successful_executions"] = 0
+                self.pipeline_monitor.pipeline_metrics["failed_executions"] = 0
+                
+                return {
+                    "status": "success",
+                    "message": "파이프라인 모니터링 통계 리셋 완료",
+                    "timestamp": datetime.now().isoformat()
+                }
+            except Exception as e:
+                logging.error(f"🔧 파이프라인 모니터링 재시작 오류: {e}")
+                raise HTTPException(status_code=500, detail=str(e))
+        
+        @self.app.post("/api/admin/clear-priority-stats")
+        async def clear_priority_stats():
+            """우선순위 통계 초기화"""
+            try:
+                # 우선순위 통계 초기화
+                for priority in self.telegram_manager.smart_priority.priority_stats:
+                    self.telegram_manager.smart_priority.priority_stats[priority] = {
+                        "count": 0, 
+                        "avg_phoenix_score": 0.0
+                    }
+                
+                return {
+                    "status": "success",
+                    "message": "우선순위 통계 초기화 완료",
+                    "timestamp": datetime.now().isoformat()
+                }
+            except Exception as e:
+                logging.error(f"🔧 우선순위 통계 초기화 오류: {e}")
+                raise HTTPException(status_code=500, detail=str(e))
+        
+        @self.app.post("/api/admin/shutdown")
+        async def admin_shutdown():
+            """관리자 종료 (기존 로직)"""
+            try:
+                # 종료 알림 전송
+                shutdown_data = {
+                    "service": "통합 NOTIFY 서비스",
+                    "status": "종료",
+                    "message": "관리자에 의해 Phoenix95 V4 통합 NOTIFY 서비스가 종료됩니다.",
+                    "cpu_percent": psutil.cpu_percent(),
+                    "memory_percent": psutil.virtual_memory().percent,
+                    "active_positions": 0
+                }
+                
+                await self.telegram_manager.send_system_alert(shutdown_data, "HIGH")
+                
+                # 백그라운드에서 종료
+                asyncio.create_task(self._delayed_shutdown())
+                
+                return {
+                    "status": "success",
+                    "message": "통합 서비스 종료 시작",
+                    "timestamp": datetime.now().isoformat()
+                }
+            except Exception as e:
+                logging.error(f"🛑 관리자 종료 오류: {e}")
+                raise HTTPException(status_code=500, detail=str(e))
+    
+    async def _enhanced_startup_sequence(self):
+        """향상된 시작 시퀀스"""
+        try:
+            logging.info("🚀 통합 NOTIFY 서비스 시작 시퀀스 실행")
+            
+            # 백그라운드 태스크 시작 (향상된 버전)
+            telegram_tasks = await self.telegram_manager.start_enhanced_processing()
+            self.background_tasks.extend(telegram_tasks)
+            
+            monitoring_tasks = await self.performance_monitor.start_enhanced_monitoring()
+            self.background_tasks.extend(monitoring_tasks)
+            
+            logging.info(f"🔄 {len(self.background_tasks)}개 향상된 백그라운드 태스크 시작")
+            
+            # 시작 알림 전송 (향상된 정보 포함)
+            startup_data = {
+                "service": "Phoenix95 V4 통합 NOTIFY",
+                "status": "시작 완료",
+                "message": f"""
+🚀 Phoenix 95 V4 Ultimate 통합 NOTIFY 서비스 시작!
+
+📱 <b>포트:</b> {config.DASHBOARD['port']}
+🎯 <b>버전:</b> V4-Ultimate-Integrated
+
+🔧 <b>핵심 기능:</b>
+• Phoenix95 AI 기반 스마트 우선순위 ✅
+• 실시간 파이프라인 모니터링 ✅
+• 향상된 배치 처리 시스템 ✅
+• 통합 대시보드 시각화 ✅
+
+⚡ <b>성능 최적화:</b>
+• uvloop: {'✅' if UVLOOP_AVAILABLE else '❌'}
+• 멀티워커 배치 처리: ✅
+• WebSocket 실시간 연결: {'✅' if config.DASHBOARD['enable_websocket'] else '❌'}
+
+💾 <b>연동 상태:</b>
+• 차트 지원: {'✅' if CHART_AVAILABLE else '❌'}
+• Redis: {'✅' if REDIS_AVAILABLE else '❌'}
+• PostgreSQL: {'✅' if POSTGRES_AVAILABLE else '❌'}
+
+🔄 <b>백그라운드 태스크:</b> {len(self.background_tasks)}개 활성
+
+🎉 모든 시스템이 정상 작동 중입니다!
+""",
+                "cpu_percent": psutil.cpu_percent(),
+                "memory_percent": psutil.virtual_memory().percent,
+                "active_positions": 0
+            }
+            
+            await self.telegram_manager.send_system_alert(startup_data, "MEDIUM")
+            
+            logging.info("✅ 통합 NOTIFY 서비스 시작 시퀀스 완료")
+            
+        except Exception as e:
+            logging.error(f"❌ 통합 NOTIFY 서비스 시작 실패: {e}")
+            raise
+    
+    async def _enhanced_shutdown_sequence(self):
+        """향상된 종료 시퀀스"""
+        try:
+            logging.info("🛑 통합 NOTIFY 서비스 종료 시퀀스 실행")
+            
+            # 종료 알림 전송
+            uptime = time.time() - self.service_stats["start_time"]
+            telegram_stats = self.telegram_manager.get_notification_stats()
+            pipeline_stats = self.pipeline_monitor.get_pipeline_stats()
+            
+            shutdown_data = {
+                "service": "Phoenix95 V4 통합 NOTIFY",
+                "status": "정상 종료",
+                "message": f"""
+👋 Phoenix 95 V4 Ultimate 통합 NOTIFY 서비스 종료
+
+📊 <b>운영 통계:</b>
+• 총 가동 시간: {str(timedelta(seconds=int(uptime)))}
+• 처리한 요청: {self.service_stats['total_requests']:,}개
+• Phoenix95 알림: {self.service_stats['phoenix95_notifications']:,}개
+• 파이프라인 처리: {pipeline_stats['pipeline_metrics']['total_signals_processed']:,}개
+
+📱 <b>텔레그램 성과:</b>
+• 총 전송: {telegram_stats['stats']['total_sent']:,}개
+• 성공률: {(telegram_stats['stats']['successful_sent'] / max(telegram_stats['stats']['total_sent'], 1)) * 100:.1f}%
+• 즉시 전송: {telegram_stats['stats']['immediate_sent']:,}개
+• 배치 전송: {telegram_stats['stats']['batch_sent']:,}개
+
+🎯 <b>스마트 우선순위:</b>
+• 사용 횟수: {telegram_stats['stats']['smart_priority_used']:,}회
+• CRITICAL: {telegram_stats['priority_stats']['CRITICAL']['count']}개
+• HIGH: {telegram_stats['priority_stats']['HIGH']['count']}개
+• MEDIUM: {telegram_stats['priority_stats']['MEDIUM']['count']}개
+• LOW: {telegram_stats['priority_stats']['LOW']['count']}개
+
+🛡️ 모든 시스템이 안전하게 종료됩니다.
+""",
+                "cpu_percent": psutil.cpu_percent(),
+                "memory_percent": psutil.virtual_memory().percent,
+                "active_positions": 0
+            }
+            
+            await self.telegram_manager.send_system_alert(shutdown_data, "MEDIUM")
+            
+            # WebSocket 연결 종료
+            for websocket in self.dashboard.active_connections:
+                try:
+                    await websocket.close()
+                except:
+                    pass
+            
+            # 백그라운드 태스크 종료
+            for task in self.background_tasks:
+                if not task.done():
+                    task.cancel()
+            
+            # 남은 메시지 처리 대기
+            await asyncio.sleep(5)
+            
+            logging.info("✅ 통합 NOTIFY 서비스 종료 시퀀스 완료")
+            
+        except Exception as e:
+            logging.error(f"❌ 통합 NOTIFY 서비스 종료 오류: {e}")
+    
+    async def _delayed_shutdown(self):
+        """지연된 종료 (관리자 명령) - 기존 로직"""
+        await asyncio.sleep(3)
+        os._exit(0)
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#                              🚀 메인 실행부 (최적화된 버전)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+async def main():
+    """최적화된 메인 실행 함수"""
+    try:
+        # uvloop 성능 최적화 적용
+        if UVLOOP_AVAILABLE:
+            uvloop.install()
+            logging.info("⚡ uvloop 성능 최적화 활성화 (30-40% 성능 향상)")
+        
+        # 로깅 설정
+        log_path = Path(config.DATA_STORAGE["log_path"])
+        log_path.mkdir(parents=True, exist_ok=True)
+        
+        logging.basicConfig(
+            level=logging.INFO,
+            format='%(asctime)s | %(name)s | %(levelname)s | [NOTIFY-INTEGRATED-8103] %(message)s',
+            handlers=[
+                logging.FileHandler(log_path / 'notify_integrated_service.log', encoding='utf-8'),
+                logging.StreamHandler(sys.stdout)
+            ]
+        )
+        
+        # 통합 서비스 애플리케이션 생성
+        notify_app = IntegratedNotifyServiceApp()
+        
+        # 서버 시작 메시지 (향상된 정보)
+        logging.info("=" * 90)
+        logging.info("🚀 Phoenix 95 V4 Ultimate - 통합 NOTIFY 서비스 시작")
+        logging.info("=" * 90)
+        logging.info(f"📱 포트: {config.DASHBOARD['port']}")
+        logging.info(f"🌐 대시보드: http://localhost:{config.DASHBOARD['port']}")
+        logging.info(f"📊 API 문서: http://localhost:{config.DASHBOARD['port']}/docs")
+        logging.info(f"🔔 텔레그램 알림: {'✅ 활성' if config.TELEGRAM['enabled'] else '❌ 비활성'}")
+        logging.info(f"🌐 WebSocket: {'✅ 활성' if config.DASHBOARD['enable_websocket'] else '❌ 비활성'}")
+        logging.info(f"⚡ uvloop 최적화: {'✅ 활성 (고성능)' if UVLOOP_AVAILABLE else '❌ 비활성 (기본 성능)'}")
+        logging.info(f"📈 실시간 차트: {'✅ 활성' if CHART_AVAILABLE else '❌ 비활성 (pip install matplotlib)'}")
+        logging.info(f"💾 Redis: {'✅ 연결' if REDIS_AVAILABLE else '❌ 비활성 (pip install aioredis)'}")
+        logging.info(f"🗄️ PostgreSQL: {'✅ 연결' if POSTGRES_AVAILABLE else '❌ 비활성 (pip install asyncpg)'}")
+        logging.info(f"🎨 테마: {config.DASHBOARD['theme'].upper()}")
+        logging.info("=" * 90)
+        logging.info("🎯 핵심 기능:")
+        logging.info("  • Phoenix95 AI 기반 스마트 우선순위 알림")
+        logging.info("  • 전체 파이프라인 실시간 모니터링")
+        logging.info("  • 서비스별 전용 알림 API (Brain, Risk, Execute)")
+        logging.info("  • 향상된 배치 처리 및 즉시 전송")
+        logging.info("  • 실시간 대시보드 파이프라인 시각화")
+        logging.info("  • 통합 성능 모니터링 및 알림")
+        logging.info("=" * 90)
+        
+        # 의존성 경고
+        missing_deps = []
+        if not UVLOOP_AVAILABLE:
+            missing_deps.append("uvloop (고성능)")
+        if not CHART_AVAILABLE:
+            missing_deps.append("matplotlib (차트)")
+        if not REDIS_AVAILABLE:
+            missing_deps.append("aioredis (Redis)")
+        if not POSTGRES_AVAILABLE:
+            missing_deps.append("asyncpg (PostgreSQL)")
+        
+        if missing_deps:
+            logging.warning(f"⚠️ 선택적 의존성 미설치: {', '.join(missing_deps)}")
+        
+        # 최적화된 서버 실행
+        uvicorn_config = uvicorn.Config(
+            notify_app.app,
+            host=config.DASHBOARD["host"],
+            port=config.DASHBOARD["port"],
+            workers=1,  # Phoenix95에 최적화된 단일 워커
+            log_level="info",
+            access_log=True,
+            reload=False,
+            loop="uvloop" if UVLOOP_AVAILABLE else "asyncio"
+        )
+        
+        server = uvicorn.Server(uvicorn_config)
+        
+        logging.info("🚀 서버 시작 중...")
+        logging.info("📱 Phoenix95 파이프라인과 연동 준비 완료!")
+        
+        await server.serve()
+        
+    except KeyboardInterrupt:
+        logging.info("🛑 사용자에 의한 서비스 종료")
+    except Exception as e:
+        logging.error(f"❌ 통합 NOTIFY 서비스 실행 오류: {e}")
+        logging.error(traceback.format_exc())
+    finally:
+        logging.info("👋 Phoenix 95 V4 Ultimate 통합 NOTIFY 서비스 종료")
+
+if __name__ == "__main__":
+    asyncio.run(main())

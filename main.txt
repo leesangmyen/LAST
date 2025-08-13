@@ -1,0 +1,2662 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Phoenix 95 V4.5 Integrated Final - 완전 통합 버전
+Windows 인코딩 + DB 스키마 + Phoenix95 통합 시스템 + 모든 문제점 완전 해결
+프로덕션 최적화 및 안정성 강화
+"""
+
+import asyncio
+import json
+import time
+import logging
+import hashlib
+import hmac
+import aiosqlite
+import re
+import sys
+import os
+import traceback
+from datetime import datetime, timedelta
+from typing import Dict, Optional, List, AsyncContextManager, Set, Union
+from contextlib import asynccontextmanager
+from fastapi import FastAPI, Request, HTTPException, BackgroundTasks
+from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.middleware.cors import CORSMiddleware
+import uvicorn
+import aiohttp
+from dataclasses import dataclass, asdict
+from enum import Enum
+from dotenv import load_dotenv
+from collections import deque
+import weakref
+import threading
+from pydantic import BaseModel, Field
+from logging.handlers import RotatingFileHandler
+
+# Python 3.11+ 호환성을 위한 async_timeout 처리
+try:
+    import async_timeout
+except ImportError:
+    # Python 3.11+에서는 asyncio.timeout 사용
+    class AsyncTimeoutWrapper:
+        def __init__(self, timeout):
+            if sys.version_info >= (3, 11):
+                self.timeout_ctx = asyncio.timeout(timeout)
+            else:
+                import async_timeout
+                self.timeout_ctx = async_timeout.timeout(timeout)
+        
+        def __aenter__(self):
+            return self.timeout_ctx.__aenter__()
+        
+        def __aexit__(self, exc_type, exc_val, exc_tb):
+            return self.timeout_ctx.__aexit__(exc_type, exc_val, exc_tb)
+    
+    async_timeout = type('async_timeout', (), {
+        'timeout': lambda t: AsyncTimeoutWrapper(t)
+    })()
+
+# Windows 인코딩 문제 해결 (치명적 문제 #1)
+if sys.platform.startswith('win'):
+    import codecs
+    sys.stdout = codecs.getwriter('utf-8')(sys.stdout.buffer, 'strict')
+    sys.stderr = codecs.getwriter('utf-8')(sys.stderr.buffer, 'strict')
+    os.environ['PYTHONIOENCODING'] = 'utf-8'
+
+# 환경변수 로드
+load_dotenv()
+
+# 로그 및 데이터 디렉토리 자동 생성
+for directory in ['logs', 'data']:
+    os.makedirs(directory, exist_ok=True)
+
+# === Windows 호환 이모지 제거 로깅 시스템 ===
+class SafeLogger:
+    """Windows 안전 로거 - 이모지 제거"""
+    
+    EMOJI_MAP = {
+        '🚀': '[START]',
+        '🔗': '[CONN]',
+        '✅': '[OK]',
+        '❌': '[ERROR]',
+        '📊': '[DB]',
+        '📥': '[IN]',
+        '🧠': '[AI]',
+        '🏛️': '[PHOENIX]',
+        '🎯': '[TARGET]',
+        '⚡': '[FAST]',
+        '🛡️': '[SECURE]',
+        '🔧': '[CONFIG]',
+        '🔥': '[HOT]',
+        '🏆': '[BEST]',
+        '📈': '[STATS]',
+        '📡': '[SERVER]',
+        '🌐': '[WEB]',
+        '🏥': '[HEALTH]',
+        '📜': '[HISTORY]',
+        '💀': '[CRITICAL]',
+        '🗄️': '[DB_ERROR]',
+        '🛑': '[STOP]',
+        '📱': '[NOTIFY]',
+        '🔄': '[PIPELINE]'
+    }
+    
+    @classmethod
+    def clean_text(cls, text: str) -> str:
+        """이모지를 안전한 텍스트로 변환"""
+        for emoji, replacement in cls.EMOJI_MAP.items():
+            text = text.replace(emoji, replacement)
+        
+        # 남은 이모지 제거 (유니코드 범위)
+        text = re.sub(r'[\U0001F600-\U0001F64F]', '[EMOJI]', text)  # 얼굴
+        text = re.sub(r'[\U0001F300-\U0001F5FF]', '[EMOJI]', text)  # 기호
+        text = re.sub(r'[\U0001F680-\U0001F6FF]', '[EMOJI]', text)  # 교통
+        text = re.sub(r'[\U0001F1E0-\U0001F1FF]', '[FLAG]', text)   # 국기
+        
+        return text
+
+# 로깅 설정 - Windows 안전하고 프로덕션 최적화
+safe_formatter = logging.Formatter(
+    '%(asctime)s - %(levelname)s - [Phoenix95] %(message)s'
+)
+
+# 콘솔 핸들러
+console_handler = logging.StreamHandler(sys.stdout)
+console_handler.setFormatter(safe_formatter)
+
+# 파일 핸들러 (RotatingFileHandler로 변경 - 로그 파일 크기 제한)
+file_handler = RotatingFileHandler(
+    'logs/phoenix95_v4_5_integrated.log', 
+    maxBytes=50*1024*1024,  # 50MB
+    backupCount=5,
+    encoding='utf-8'
+)
+file_handler.setFormatter(safe_formatter)
+
+# 로거 설정
+logger = logging.getLogger(__name__)
+logger.setLevel(logging.INFO)
+logger.addHandler(console_handler)
+logger.addHandler(file_handler)
+
+# 기존 핸들러 제거
+for handler in logger.handlers[:-2]:
+    logger.removeHandler(handler)
+
+# 로그 메시지 래퍼
+def log_safe(level: str, message: str):
+    """안전한 로그 출력"""
+    clean_msg = SafeLogger.clean_text(message)
+    getattr(logger, level.lower())(clean_msg)
+
+# === Phoenix95 통합 모델 ===
+@dataclass
+class SignalData:
+    """Phoenix95 표준 신호 데이터 모델"""
+    signal_id: str
+    symbol: str
+    action: str
+    price: float
+    confidence: float
+    timestamp: str = None
+    
+    # 기술적 분석 지표
+    alpha_score: Optional[float] = None
+    rsi: Optional[float] = None
+    macd: Optional[float] = None
+    volume: Optional[float] = None
+    z_score: Optional[float] = None
+    ml_signal: Optional[float] = None
+    ml_confidence: Optional[float] = None
+    
+    # Phoenix95 고급 지표
+    smart_score: Optional[float] = None
+    liquidity_score: Optional[float] = None
+    market_regime: Optional[str] = None
+    
+    # 메타데이터
+    timeframe: str = "1h"
+    strategy: str = "PHOENIX95_HEDGE_FUND_V7"
+    source: str = "TradingView"
+    
+    def __post_init__(self):
+        if not self.timestamp:
+            self.timestamp = datetime.now().isoformat()
+    
+    def to_dict(self) -> dict:
+        """딕셔너리로 변환"""
+        return asdict(self)
+    
+    def is_valid(self) -> bool:
+        """기본 유효성 검증"""
+        return (
+            bool(self.symbol) and 
+            bool(self.action) and 
+            self.price > 0 and 
+            0 <= self.confidence <= 1
+        )
+
+@dataclass
+class Phoenix95AnalysisResult:
+    """Phoenix95 분석 결과"""
+    phoenix_score: float
+    recommendation: str
+    risk_level: str
+    expected_return: float
+    stop_loss: float
+    take_profit: float
+    confidence_interval: Dict[str, float]
+    analysis_time_ms: float
+    
+    def is_approved(self, threshold: float = 85.0) -> bool:
+        """Phoenix95 승인 기준"""
+        return self.phoenix_score >= threshold
+
+# === 통합 설정 시스템 ===
+class ServiceConfig:
+    """Phoenix95 통합 서비스 설정"""
+    
+    def __init__(self):
+        # 서비스 URL 설정
+        self.BRAIN_SERVICE_URL = os.getenv("BRAIN_SERVICE_URL", "http://localhost:8100")
+        self.NOTIFY_SERVICE_URL = os.getenv("NOTIFY_SERVICE_URL", "http://localhost:8105")
+        self.RISK_MANAGER_URL = os.getenv("RISK_MANAGER_URL", "http://localhost:8103")
+        self.EXECUTION_SERVICE_URL = os.getenv("EXECUTION_SERVICE_URL", "http://localhost:8104")
+        
+        # 타임아웃 및 재시도 설정
+        self.SERVICE_TIMEOUT = int(os.getenv("SERVICE_TIMEOUT", "30"))
+        self.MAX_RETRIES = int(os.getenv("MAX_RETRIES", "3"))
+        self.RETRY_DELAY = float(os.getenv("RETRY_DELAY", "1.0"))
+        
+        # Phoenix95 설정
+        self.PHOENIX95_CONFIG = {
+            "score_threshold": float(os.getenv("PHOENIX95_SCORE_THRESHOLD", "85.0")),
+            "analysis_timeout": int(os.getenv("PHOENIX95_ANALYSIS_TIMEOUT", "10")),
+            "enable_ml_signals": os.getenv("PHOENIX95_ENABLE_ML", "true").lower() == "true",
+            "enable_smart_scoring": os.getenv("PHOENIX95_ENABLE_SMART", "true").lower() == "true"
+        }
+        
+        # 허용된 심볼 목록
+        self.ALLOWED_SYMBOLS = [
+            "BTCUSDT", "ETHUSDT", "BNBUSDT", "ADAUSDT", "DOGEUSDT",
+            "XRPUSDT", "SOLUSDT", "AVAXUSDT", "DOTUSDT", "LINKUSDT",
+            "MATICUSDT", "ATOMUSDT", "FTMUSDT", "NEARUSDT", "SANDUSDT"
+        ]
+
+# === 구조화된 커스텀 예외 클래스 ===
+class PoolException(Exception):
+    """기본 풀 예외 클래스"""
+    pass
+
+class PoolExhaustedException(PoolException):
+    """풀 고갈 예외"""
+    def __init__(self, timeout: float, pool_size: int, busy_count: int):
+        self.timeout = timeout
+        self.pool_size = pool_size
+        self.busy_count = busy_count
+        super().__init__(
+            f"연결 풀 고갈: {timeout}초 대기 후에도 연결을 얻을 수 없음 "
+            f"(풀 크기: {pool_size}, 사용 중: {busy_count})"
+        )
+
+class ConnectionCreationException(PoolException):
+    """연결 생성 실패 예외"""
+    def __init__(self, reason: str):
+        self.reason = reason
+        super().__init__(f"데이터베이스 연결 생성 실패: {reason}")
+
+class ConnectionHealthException(PoolException):
+    """연결 상태 불량 예외"""
+    def __init__(self, connection_id: int, reason: str):
+        self.connection_id = connection_id
+        self.reason = reason
+        super().__init__(f"연결 {connection_id} 상태 불량: {reason}")
+
+class PoolInitializationException(PoolException):
+    """풀 초기화 실패 예외"""
+    def __init__(self, reason: str):
+        self.reason = reason
+        super().__init__(f"커넥션 풀 초기화 실패: {reason}")
+
+class DatabaseMigrationException(PoolException):
+    """데이터베이스 마이그레이션 실패 예외"""
+    def __init__(self, reason: str, version: int = None):
+        self.reason = reason
+        self.version = version
+        super().__init__(f"DB 마이그레이션 실패 (v{version}): {reason}")
+
+# Phoenix95 전용 예외 클래스
+class Phoenix95Exception(Exception):
+    """Phoenix95 시스템 예외"""
+    pass
+
+class SignalValidationException(Phoenix95Exception):
+    """신호 검증 실패 예외"""
+    def __init__(self, reason: str, signal_data: dict = None):
+        self.reason = reason
+        self.signal_data = signal_data
+        super().__init__(f"신호 검증 실패: {reason}")
+
+class PipelineException(Phoenix95Exception):
+    """파이프라인 처리 예외"""
+    def __init__(self, stage: str, reason: str):
+        self.stage = stage
+        self.reason = reason
+        super().__init__(f"파이프라인 {stage} 단계 실패: {reason}")
+
+class BrainServiceException(Phoenix95Exception):
+    """AI Brain 서비스 예외"""
+    def __init__(self, reason: str, status_code: int = None, response_text: str = None):
+        self.reason = reason
+        self.status_code = status_code
+        self.response_text = response_text
+        super().__init__(f"Brain 서비스 오류: {reason}")
+
+# 설정 인스턴스
+config = ServiceConfig()
+
+DATABASE_CONFIG = {
+    "pool_size": int(os.getenv("DB_POOL_SIZE", "10")),
+    "max_pool_size": int(os.getenv("DB_MAX_POOL_SIZE", "20")),
+    "min_pool_size": int(os.getenv("DB_MIN_POOL_SIZE", "5")),
+    "pool_timeout": int(os.getenv("DB_POOL_TIMEOUT", "30")),
+    "connection_timeout": int(os.getenv("DB_CONNECTION_TIMEOUT", "30")),
+    "idle_timeout": int(os.getenv("DB_IDLE_TIMEOUT", "300")),
+    "max_lifetime": int(os.getenv("DB_MAX_LIFETIME", "3600")),
+    "database_url": os.getenv("DATABASE_URL", "sqlite:///data/phoenix95_integrated.db"),
+    "health_check_interval": int(os.getenv("DB_HEALTH_CHECK_INTERVAL", "60")),
+    "max_concurrent_acquisitions": int(os.getenv("DB_MAX_CONCURRENT_ACQUISITIONS", "50")),
+    "connection_retry_attempts": int(os.getenv("DB_CONNECTION_RETRY_ATTEMPTS", "3")),
+    "connection_retry_delay": float(os.getenv("DB_CONNECTION_RETRY_DELAY", "1.0")),
+    "enable_wal_mode": os.getenv("DB_ENABLE_WAL", "true").lower() == "true"
+}
+
+WEBHOOK_CONFIG = {
+    "secret_key": os.getenv("WEBHOOK_SECRET", "phoenix95_integrated_v4"),
+    "max_signals_per_minute": int(os.getenv("MAX_SIGNALS_PER_MINUTE", "10")),
+    "signal_timeout": int(os.getenv("SIGNAL_TIMEOUT", "300")),
+    "enable_signature_verification": os.getenv("ENABLE_SIGNATURE_VERIFICATION", "false").lower() == "true",
+    "max_concurrent_requests": int(os.getenv("MAX_CONCURRENT_REQUESTS", "100")),
+    "enable_detailed_logging": os.getenv("WEBHOOK_DETAILED_LOGGING", "false").lower() == "true",
+    "log_sampling_rate": float(os.getenv("WEBHOOK_LOG_SAMPLING_RATE", "0.1"))
+}
+
+# WAL 모드 충돌 방지를 위한 글로벌 락
+_wal_mode_lock = threading.Lock()
+_wal_mode_initialized = False
+
+# === 데이터베이스 스키마 마이그레이션 시스템 ===
+class DatabaseMigrator:
+    """데이터베이스 마이그레이션 관리자 (치명적 문제 #2 해결)"""
+    
+    SCHEMA_VERSION = 3  # Phoenix95 통합을 위한 업데이트된 스키마 버전
+    
+    @staticmethod
+    async def get_schema_version(db: aiosqlite.Connection) -> int:
+        """현재 스키마 버전 확인"""
+        try:
+            async with db.execute("PRAGMA user_version") as cursor:
+                result = await cursor.fetchone()
+                return result[0] if result else 0
+        except Exception:
+            return 0
+    
+    @staticmethod
+    async def set_schema_version(db: aiosqlite.Connection, version: int):
+        """스키마 버전 설정"""
+        await db.execute(f"PRAGMA user_version = {version}")
+        await db.commit()
+    
+    @staticmethod
+    async def check_column_exists(db: aiosqlite.Connection, table: str, column: str) -> bool:
+        """컬럼 존재 여부 확인"""
+        try:
+            async with db.execute(f"PRAGMA table_info({table})") as cursor:
+                columns = await cursor.fetchall()
+                return any(col[1] == column for col in columns)
+        except Exception:
+            return False
+    
+    @staticmethod
+    async def migrate_to_v1(db: aiosqlite.Connection):
+        """V1 마이그레이션: 기본 테이블 생성"""
+        log_safe('info', "[DB] V1 마이그레이션 시작: 기본 테이블 생성")
+        
+        # 기본 signals 테이블
+        await db.execute('''
+            CREATE TABLE IF NOT EXISTS signals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                action TEXT NOT NULL,
+                price REAL NOT NULL,
+                confidence REAL NOT NULL,
+                source TEXT NOT NULL,
+                timeframe TEXT,
+                volume REAL,
+                rsi REAL,
+                macd REAL,
+                strategy TEXT,
+                processed BOOLEAN DEFAULT FALSE,
+                success BOOLEAN DEFAULT FALSE,
+                error_message TEXT,
+                raw_data TEXT,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+                updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            )
+        ''')
+        
+        # 기본 웹훅 로그 테이블
+        await db.execute('''
+            CREATE TABLE IF NOT EXISTS webhook_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
+                client_ip TEXT,
+                raw_data_sample TEXT,
+                processing_time_ms REAL,
+                status TEXT,
+                error_message TEXT
+            )
+        ''')
+        
+        # 기본 인덱스
+        await db.execute('CREATE INDEX IF NOT EXISTS idx_signals_timestamp ON signals(timestamp)')
+        await db.execute('CREATE INDEX IF NOT EXISTS idx_signals_symbol ON signals(symbol)')
+        await db.execute('CREATE INDEX IF NOT EXISTS idx_webhook_logs_timestamp ON webhook_logs(timestamp)')
+        
+        await db.commit()
+        log_safe('info', "[DB] V1 마이그레이션 완료")
+    
+    @staticmethod
+    async def migrate_to_v2(db: aiosqlite.Connection):
+        """V2 마이그레이션: 새 컬럼 추가 (치명적 문제 해결)"""
+        log_safe('info', "[DB] V2 마이그레이션 시작: 새 컬럼 추가")
+        
+        # signals 테이블에 새 컬럼 추가
+        new_columns_signals = [
+            ('alpha_score', 'REAL'),
+            ('z_score', 'REAL'),
+            ('ml_signal', 'REAL'),
+            ('ml_confidence', 'REAL'),
+            ('parsing_method', 'TEXT'),
+            ('processing_time_ms', 'REAL'),
+            ('brain_analysis_result', 'TEXT')
+        ]
+        
+        for column_name, column_type in new_columns_signals:
+            if not await DatabaseMigrator.check_column_exists(db, 'signals', column_name):
+                try:
+                    await db.execute(f'ALTER TABLE signals ADD COLUMN {column_name} {column_type}')
+                    log_safe('info', f"[DB] signals 테이블에 {column_name} 컬럼 추가됨")
+                except Exception as e:
+                    log_safe('error', f"[DB] {column_name} 컬럼 추가 실패: {e}")
+                    raise DatabaseMigrationException(f"{column_name} 컬럼 추가 실패: {e}", 2)
+        
+        # webhook_logs 테이블에 새 컬럼 추가
+        new_columns_logs = [
+            ('parsing_method', 'TEXT'),
+            ('brain_analysis_success', 'BOOLEAN')
+        ]
+        
+        for column_name, column_type in new_columns_logs:
+            if not await DatabaseMigrator.check_column_exists(db, 'webhook_logs', column_name):
+                try:
+                    await db.execute(f'ALTER TABLE webhook_logs ADD COLUMN {column_name} {column_type}')
+                    log_safe('info', f"[DB] webhook_logs 테이블에 {column_name} 컬럼 추가됨")
+                except Exception as e:
+                    log_safe('error', f"[DB] {column_name} 컬럼 추가 실패: {e}")
+                    raise DatabaseMigrationException(f"{column_name} 컬럼 추가 실패: {e}", 2)
+        
+        await db.commit()
+        log_safe('info', "[DB] V2 마이그레이션 완료")
+    
+    @staticmethod
+    async def migrate_to_v3(db: aiosqlite.Connection):
+        """V3 마이그레이션: Phoenix95 통합 테이블 추가"""
+        log_safe('info', "[DB] V3 마이그레이션 시작: Phoenix95 통합 테이블")
+        
+        # Phoenix95 통합 컬럼 추가
+        phoenix95_columns = [
+            ('signal_id', 'TEXT'),
+            ('smart_score', 'REAL'),
+            ('liquidity_score', 'REAL'),
+            ('market_regime', 'TEXT'),
+            ('phoenix_score', 'REAL'),
+            ('phoenix_approved', 'BOOLEAN'),
+            ('pipeline_stage', 'TEXT'),
+            ('pipeline_success', 'BOOLEAN')
+        ]
+        
+        for column_name, column_type in phoenix95_columns:
+            if not await DatabaseMigrator.check_column_exists(db, 'signals', column_name):
+                try:
+                    await db.execute(f'ALTER TABLE signals ADD COLUMN {column_name} {column_type}')
+                    log_safe('info', f"[DB] Phoenix95 컬럼 추가: {column_name}")
+                except Exception as e:
+                    log_safe('error', f"[DB] Phoenix95 {column_name} 컬럼 추가 실패: {e}")
+                    raise DatabaseMigrationException(f"Phoenix95 {column_name} 컬럼 추가 실패: {e}", 3)
+        
+        # Phoenix95 파이프라인 로그 테이블 생성
+        await db.execute('''
+            CREATE TABLE IF NOT EXISTS phoenix95_pipeline_logs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                signal_id TEXT NOT NULL,
+                stage TEXT NOT NULL,
+                status TEXT NOT NULL,
+                stage_start_time DATETIME NOT NULL,
+                stage_end_time DATETIME,
+                processing_time_ms REAL,
+                input_data TEXT,
+                output_data TEXT,
+                error_message TEXT,
+                created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+            )
+        ''')
+        
+        # Phoenix95 인덱스 추가
+        try:
+            await db.execute('CREATE INDEX IF NOT EXISTS idx_signals_phoenix_score ON signals(phoenix_score)')
+            await db.execute('CREATE INDEX IF NOT EXISTS idx_signals_signal_id ON signals(signal_id)')
+            await db.execute('CREATE INDEX IF NOT EXISTS idx_pipeline_logs_signal_id ON phoenix95_pipeline_logs(signal_id)')
+            await db.execute('CREATE INDEX IF NOT EXISTS idx_pipeline_logs_stage ON phoenix95_pipeline_logs(stage)')
+            log_safe('info', "[DB] Phoenix95 인덱스 생성 완료")
+        except Exception as e:
+            log_safe('warning', f"[DB] Phoenix95 인덱스 생성 실패: {e}")
+        
+        await db.commit()
+        log_safe('info', "[DB] V3 마이그레이션 완료 - Phoenix95 통합")
+    
+    @classmethod
+    async def run_migrations(cls, db: aiosqlite.Connection):
+        """모든 마이그레이션 실행"""
+        current_version = await cls.get_schema_version(db)
+        target_version = cls.SCHEMA_VERSION
+        
+        log_safe('info', f"[DB] 스키마 마이그레이션 시작: v{current_version} -> v{target_version}")
+        
+        if current_version >= target_version:
+            log_safe('info', "[DB] 마이그레이션 불필요")
+            return
+        
+        try:
+            if current_version < 1:
+                await cls.migrate_to_v1(db)
+                await cls.set_schema_version(db, 1)
+            
+            if current_version < 2:
+                await cls.migrate_to_v2(db)
+                await cls.set_schema_version(db, 2)
+            
+            if current_version < 3:
+                await cls.migrate_to_v3(db)
+                await cls.set_schema_version(db, 3)
+            
+            log_safe('info', f"[DB] 모든 마이그레이션 완료: v{target_version}")
+            
+        except Exception as e:
+            log_safe('error', f"[DB] 마이그레이션 실패: {e}")
+            raise DatabaseMigrationException(f"마이그레이션 실패: {e}")
+
+# === 풀드 연결 클래스 ===
+class PooledConnection:
+    """향상된 풀링된 데이터베이스 연결 래퍼"""
+    
+    def __init__(self, connection: aiosqlite.Connection, pool: 'ConnectionPool'):
+        self.connection = connection
+        self.pool = pool
+        self.created_at = time.time()
+        self.last_used = time.time()
+        self.in_use = False
+        self.connection_id = id(connection)
+        self._transaction_count = 0
+        self._is_healthy = True
+        self._last_health_check = time.time()
+        self._health_check_failures = 0
+        self._weak_ref_pool = weakref.ref(pool)
+    
+    async def ping(self) -> bool:
+        """연결 상태 확인"""
+        try:
+            now = time.time()
+            if now - self._last_health_check < 10:
+                return self._is_healthy
+            
+            start_time = time.time()
+            await asyncio.wait_for(
+                self.connection.execute("SELECT 1"), 
+                timeout=3.0
+            )
+            ping_time = time.time() - start_time
+            
+            self._is_healthy = True
+            self._health_check_failures = 0
+            self._last_health_check = now
+            
+            if ping_time > 0.5:
+                log_safe('warning', f"연결 {self.connection_id} 응답 지연: {ping_time:.3f}s")
+            
+            return True
+            
+        except asyncio.TimeoutError:
+            log_safe('warning', f"연결 {self.connection_id} 핑 타임아웃")
+            self._health_check_failures += 1
+            self._is_healthy = False
+            return False
+        except Exception as e:
+            log_safe('warning', f"연결 {self.connection_id} 핑 실패: {e}")
+            self._health_check_failures += 1
+            self._is_healthy = False
+            return False
+    
+    @property
+    def age(self) -> float:
+        return time.time() - self.created_at
+    
+    @property
+    def idle_time(self) -> float:
+        return time.time() - self.last_used
+    
+    @property
+    def is_expired(self) -> bool:
+        return (self.age > DATABASE_CONFIG["max_lifetime"] or 
+                self.idle_time > DATABASE_CONFIG["idle_timeout"] or
+                self._health_check_failures > 3)
+    
+    @property
+    def is_healthy(self) -> bool:
+        return self._is_healthy and not self.is_expired
+    
+    def mark_used(self):
+        self.last_used = time.time()
+        self.in_use = True
+        self._transaction_count += 1
+    
+    def mark_returned(self):
+        self.last_used = time.time()
+        self.in_use = False
+    
+    async def close(self):
+        """연결 종료"""
+        try:
+            if self.connection:
+                try:
+                    await asyncio.wait_for(self.connection.rollback(), timeout=2.0)
+                except Exception:
+                    pass
+                
+                await asyncio.wait_for(self.connection.close(), timeout=5.0)
+                log_safe('debug', f"연결 {self.connection_id} 완전 종료됨 (생존시간: {self.age:.1f}s)")
+        except asyncio.TimeoutError:
+            log_safe('warning', f"연결 {self.connection_id} 종료 타임아웃")
+        except Exception as e:
+            log_safe('warning', f"연결 종료 오류: {e}")
+        finally:
+            self.connection = None
+            self.pool = None
+            self._weak_ref_pool = None
+
+# === 커넥션 풀 ===
+class ConnectionPool:
+    """완전 최적화된 커넥션 풀 구현"""
+    
+    def __init__(self, database_url: str):
+        self.database_url = database_url
+        self.db_path = database_url.replace("sqlite:///", "") if database_url.startswith("sqlite") else database_url
+        
+        self._pool: deque[PooledConnection] = deque()
+        self._busy_connections: Set[PooledConnection] = set()
+        self._pool_lock = asyncio.Lock()
+        self._condition = asyncio.Condition(self._pool_lock)
+        
+        self._acquisition_semaphore = asyncio.Semaphore(DATABASE_CONFIG["max_concurrent_acquisitions"])
+        self._creation_lock = asyncio.Lock()
+        
+        self._stats = {
+            "total_created": 0,
+            "total_destroyed": 0,
+            "current_pool_size": 0,
+            "current_busy": 0,
+            "total_borrowed": 0,
+            "total_returned": 0,
+            "health_checks": 0,
+            "health_check_failures": 0,
+            "pool_exhaustions": 0,
+            "connection_errors": 0,
+            "creation_failures": 0,
+            "timeout_errors": 0,
+            "semaphore_waits": 0,
+            "avg_acquisition_time": 0.0,
+            "max_acquisition_time": 0.0,
+            "total_acquisition_time": 0.0,
+            "webhook_total_requests": 0,
+            "webhook_parsing_successes": 0,
+            "webhook_parsing_errors": 0,
+            "webhook_validation_successes": 0,
+            "webhook_validation_errors": 0,
+            "webhook_brain_requests": 0,
+            "webhook_brain_successes": 0,
+            "webhook_brain_failures": 0,
+            "webhook_processing_times": deque(maxlen=1000),
+            # Phoenix95 통계 추가
+            "phoenix95_total_pipelines": 0,
+            "phoenix95_successful_pipelines": 0,
+            "phoenix95_failed_pipelines": 0,
+            "phoenix95_approved_signals": 0,
+            "phoenix95_rejected_signals": 0,
+            "phoenix95_avg_pipeline_time": 0.0,
+            "phoenix95_pipeline_times": deque(maxlen=1000)
+        }
+        
+        self._health_check_task = None
+        self._cleanup_task = None
+        self._stats_task = None
+        self._initialized = False
+        self._shutdown = False
+    
+    async def initialize(self):
+        """풀 초기화 (마이그레이션 포함)"""
+        if self._initialized:
+            return
+        
+        log_safe('info', "[CONN] 커넥션 풀 초기화 시작")
+        
+        try:
+            # WAL 모드 한 번만 설정
+            global _wal_mode_initialized
+            with _wal_mode_lock:
+                if not _wal_mode_initialized and DATABASE_CONFIG["enable_wal_mode"]:
+                    await self._initialize_wal_mode()
+                    _wal_mode_initialized = True
+            
+            # 데이터베이스 마이그레이션 실행 (치명적 문제 해결)
+            await self._run_database_migration()
+            
+            # 초기 연결 생성
+            successful_connections = 0
+            for i in range(DATABASE_CONFIG["pool_size"]):
+                try:
+                    conn = await self._create_connection_with_retry()
+                    if conn:
+                        self._pool.append(conn)
+                        self._stats["total_created"] += 1
+                        successful_connections += 1
+                except Exception as e:
+                    log_safe('error', f"초기 연결 생성 실패 ({i+1}): {e}")
+                    self._stats["creation_failures"] += 1
+            
+            if successful_connections == 0:
+                raise PoolInitializationException("초기 연결을 하나도 생성할 수 없음")
+            
+            self._stats["current_pool_size"] = len(self._pool)
+            
+            # 백그라운드 태스크 시작
+            self._health_check_task = asyncio.create_task(self._health_check_worker())
+            self._cleanup_task = asyncio.create_task(self._cleanup_worker())
+            self._stats_task = asyncio.create_task(self._stats_worker())
+            
+            self._initialized = True
+            log_safe('info', f"[OK] 커넥션 풀 초기화 완료 (생성된 연결: {len(self._pool)}개)")
+            
+        except Exception as e:
+            log_safe('error', f"커넥션 풀 초기화 실패: {e}")
+            await self._cleanup_failed_initialization()
+            raise PoolInitializationException(str(e))
+    
+    async def _run_database_migration(self):
+        """데이터베이스 마이그레이션 실행"""
+        log_safe('info', "[DB] 데이터베이스 마이그레이션 시작")
+        
+        try:
+            # 임시 연결로 마이그레이션 실행
+            temp_connection = await aiosqlite.connect(
+                self.db_path,
+                timeout=DATABASE_CONFIG["connection_timeout"]
+            )
+            
+            await DatabaseMigrator.run_migrations(temp_connection)
+            await temp_connection.close()
+            
+            log_safe('info', "[OK] 데이터베이스 마이그레이션 완료")
+            
+        except Exception as e:
+            log_safe('error', f"[DB_ERROR] 마이그레이션 실패: {e}")
+            raise DatabaseMigrationException(str(e))
+    
+    async def _initialize_wal_mode(self):
+        """WAL 모드 안전한 초기화"""
+        try:
+            temp_connection = await aiosqlite.connect(
+                self.db_path,
+                timeout=DATABASE_CONFIG["connection_timeout"]
+            )
+            
+            await temp_connection.execute("PRAGMA journal_mode=WAL")
+            await temp_connection.execute("PRAGMA synchronous=NORMAL")
+            await temp_connection.execute("PRAGMA cache_size=10000")
+            await temp_connection.execute("PRAGMA foreign_keys=ON")
+            await temp_connection.execute("PRAGMA temp_store=MEMORY")
+            await temp_connection.execute("PRAGMA mmap_size=268435456")
+            
+            await temp_connection.close()
+            log_safe('info', "[OK] WAL 모드 안전하게 초기화됨")
+            
+        except Exception as e:
+            log_safe('warning', f"WAL 모드 초기화 실패: {e}")
+            raise
+    
+    async def _create_connection_with_retry(self) -> Optional[PooledConnection]:
+        """재시도 로직이 포함된 연결 생성"""
+        last_error = None
+        
+        for attempt in range(DATABASE_CONFIG["connection_retry_attempts"]):
+            try:
+                return await self._create_connection()
+            except Exception as e:
+                last_error = e
+                if attempt < DATABASE_CONFIG["connection_retry_attempts"] - 1:
+                    delay = DATABASE_CONFIG["connection_retry_delay"] * (2 ** attempt)
+                    log_safe('warning', f"연결 생성 실패 (시도 {attempt + 1}), {delay}초 후 재시도: {e}")
+                    await asyncio.sleep(delay)
+                else:
+                    log_safe('error', f"연결 생성 최종 실패: {e}")
+        
+        raise ConnectionCreationException(str(last_error))
+    
+    async def _create_connection(self) -> Optional[PooledConnection]:
+        """새 연결 생성"""
+        try:
+            if self.database_url.startswith("sqlite"):
+                connection = await aiosqlite.connect(
+                    self.db_path,
+                    timeout=DATABASE_CONFIG["connection_timeout"]
+                )
+                
+                if not DATABASE_CONFIG["enable_wal_mode"]:
+                    await connection.execute("PRAGMA synchronous=NORMAL")
+                    await connection.execute("PRAGMA cache_size=10000")
+                    await connection.execute("PRAGMA foreign_keys=ON")
+                    await connection.execute("PRAGMA temp_store=MEMORY")
+                
+                pooled_conn = PooledConnection(connection, self)
+                log_safe('debug', f"새 연결 생성됨: {pooled_conn.connection_id}")
+                return pooled_conn
+            else:
+                raise NotImplementedError("PostgreSQL 지원 예정")
+                
+        except Exception as e:
+            log_safe('error', f"연결 생성 실패: {e}")
+            self._stats["connection_errors"] += 1
+            raise ConnectionCreationException(str(e))
+    
+    @asynccontextmanager
+    async def get_connection(self, timeout: Optional[float] = None) -> AsyncContextManager[aiosqlite.Connection]:
+        """풀에서 연결 가져오기"""
+        if timeout is None:
+            timeout = DATABASE_CONFIG["pool_timeout"]
+        
+        start_time = time.time()
+        pooled_conn = None
+        acquisition_start = time.time()
+        
+        async with self._acquisition_semaphore:
+            self._stats["semaphore_waits"] += 1
+            
+            try:
+                async with async_timeout.timeout(timeout):
+                    async with self._condition:
+                        while True:
+                            pooled_conn = await self._get_available_connection()
+                            if pooled_conn:
+                                break
+                            
+                            if len(self._pool) + len(self._busy_connections) < DATABASE_CONFIG["max_pool_size"]:
+                                async with self._creation_lock:
+                                    if len(self._pool) + len(self._busy_connections) < DATABASE_CONFIG["max_pool_size"]:
+                                        try:
+                                            new_conn = await self._create_connection_with_retry()
+                                            if new_conn:
+                                                pooled_conn = new_conn
+                                                self._stats["total_created"] += 1
+                                                break
+                                        except Exception as e:
+                                            log_safe('warning', f"새 연결 생성 실패: {e}")
+                                            self._stats["creation_failures"] += 1
+                            
+                            self._stats["pool_exhaustions"] += 1
+                            current_pool = len(self._pool)
+                            current_busy = len(self._busy_connections)
+                            log_safe('warning', f"커넥션 풀 고갈 - 풀: {current_pool}, 사용중: {current_busy}")
+                            await self._condition.wait()
+                
+                if pooled_conn:
+                    if not await pooled_conn.ping():
+                        await pooled_conn.close()
+                        try:
+                            pooled_conn = await self._create_connection_with_retry()
+                            if not pooled_conn:
+                                raise ConnectionCreationException("새 연결 생성 실패")
+                        except Exception as e:
+                            raise ConnectionHealthException(pooled_conn.connection_id if pooled_conn else -1, str(e))
+                    
+                    pooled_conn.mark_used()
+                    self._busy_connections.add(pooled_conn)
+                    self._stats["current_busy"] = len(self._busy_connections)
+                    self._stats["total_borrowed"] += 1
+                    
+                    acquisition_time = time.time() - acquisition_start
+                    self._stats["total_acquisition_time"] += acquisition_time
+                    self._stats["avg_acquisition_time"] = self._stats["total_acquisition_time"] / self._stats["total_borrowed"]
+                    self._stats["max_acquisition_time"] = max(self._stats["max_acquisition_time"], acquisition_time)
+                    
+                    log_safe('debug', f"연결 대여: {pooled_conn.connection_id}")
+                    
+                    yield pooled_conn.connection
+                else:
+                    raise PoolExhaustedException(timeout, len(self._pool), len(self._busy_connections))
+                
+            except asyncio.TimeoutError:
+                self._stats["timeout_errors"] += 1
+                current_pool = len(self._pool)
+                current_busy = len(self._busy_connections)
+                log_safe('error', f"연결 획득 타임아웃 ({timeout}s)")
+                raise PoolExhaustedException(timeout, current_pool, current_busy)
+            except Exception as e:
+                log_safe('error', f"연결 획득 오류: {e}")
+                if isinstance(e, (PoolException, ConnectionCreationException, ConnectionHealthException)):
+                    raise
+                else:
+                    raise PoolException(f"예상치 못한 오류: {e}")
+            finally:
+                if pooled_conn:
+                    await self._return_connection(pooled_conn)
+    
+    async def _get_available_connection(self) -> Optional[PooledConnection]:
+        """사용 가능한 연결 찾기"""
+        healthy_connections = []
+        
+        while self._pool:
+            conn = self._pool.popleft()
+            
+            if conn.is_healthy:
+                healthy_connections.append(conn)
+                if len(healthy_connections) == 1:
+                    for hc in healthy_connections[1:]:
+                        self._pool.appendleft(hc)
+                    return healthy_connections[0]
+            else:
+                await conn.close()
+                self._stats["total_destroyed"] += 1
+                log_safe('debug', f"만료된 연결 제거: {conn.connection_id}")
+        
+        for hc in healthy_connections:
+            self._pool.appendleft(hc)
+        
+        return None
+    
+    async def _return_connection(self, pooled_conn: PooledConnection):
+        """연결 반환"""
+        async with self._condition:
+            if pooled_conn in self._busy_connections:
+                self._busy_connections.remove(pooled_conn)
+                self._stats["current_busy"] = len(self._busy_connections)
+                self._stats["total_returned"] += 1
+            
+            pooled_conn.mark_returned()
+            
+            if (pooled_conn.is_healthy and 
+                len(self._pool) < DATABASE_CONFIG["max_pool_size"] and
+                not self._shutdown):
+                
+                self._pool.append(pooled_conn)
+                self._stats["current_pool_size"] = len(self._pool)
+                log_safe('debug', f"연결 반환: {pooled_conn.connection_id}")
+            else:
+                await pooled_conn.close()
+                self._stats["total_destroyed"] += 1
+                log_safe('debug', f"연결 폐기: {pooled_conn.connection_id}")
+            
+            self._condition.notify()
+    
+    def increment_webhook_stat(self, stat_name: str, processing_time: float = None):
+        """웹훅 통계 증가"""
+        if stat_name in self._stats:
+            self._stats[stat_name] += 1
+        
+        if processing_time is not None:
+            self._stats["webhook_processing_times"].append(processing_time)
+    
+    def increment_phoenix95_stat(self, stat_name: str, pipeline_time: float = None):
+        """Phoenix95 통계 증가"""
+        if stat_name in self._stats:
+            self._stats[stat_name] += 1
+        
+        if pipeline_time is not None:
+            self._stats["phoenix95_pipeline_times"].append(pipeline_time)
+            # 평균 계산 업데이트
+            pipeline_times = list(self._stats["phoenix95_pipeline_times"])
+            if pipeline_times:
+                self._stats["phoenix95_avg_pipeline_time"] = sum(pipeline_times) / len(pipeline_times)
+    
+    def get_webhook_stats(self) -> Dict:
+        """웹훅 통계 반환"""
+        processing_times = list(self._stats["webhook_processing_times"])
+        avg_processing_time = sum(processing_times) / len(processing_times) if processing_times else 0
+        
+        total_requests = self._stats["webhook_total_requests"]
+        parsing_success_rate = (self._stats["webhook_parsing_successes"] / max(total_requests, 1)) * 100
+        validation_success_rate = (self._stats["webhook_validation_successes"] / max(total_requests, 1)) * 100
+        
+        brain_total = self._stats["webhook_brain_requests"]
+        brain_success_rate = (self._stats["webhook_brain_successes"] / max(brain_total, 1)) * 100
+        
+        return {
+            "total_requests": total_requests,
+            "parsing": {
+                "successes": self._stats["webhook_parsing_successes"],
+                "errors": self._stats["webhook_parsing_errors"],
+                "success_rate": parsing_success_rate
+            },
+            "validation": {
+                "successes": self._stats["webhook_validation_successes"],
+                "errors": self._stats["webhook_validation_errors"],
+                "success_rate": validation_success_rate
+            },
+            "brain_service": {
+                "total_requests": brain_total,
+                "successes": self._stats["webhook_brain_successes"],
+                "failures": self._stats["webhook_brain_failures"],
+                "success_rate": brain_success_rate
+            },
+            "performance": {
+                "avg_processing_time_ms": avg_processing_time,
+                "recent_samples": len(processing_times)
+            }
+        }
+    
+    def get_phoenix95_stats(self) -> Dict:
+        """Phoenix95 통계 반환"""
+        total_pipelines = self._stats["phoenix95_total_pipelines"]
+        success_rate = (self._stats["phoenix95_successful_pipelines"] / max(total_pipelines, 1)) * 100
+        approval_rate = (self._stats["phoenix95_approved_signals"] / max(total_pipelines, 1)) * 100
+        
+        return {
+            "total_pipelines": total_pipelines,
+            "successful_pipelines": self._stats["phoenix95_successful_pipelines"],
+            "failed_pipelines": self._stats["phoenix95_failed_pipelines"],
+            "success_rate": success_rate,
+            "approved_signals": self._stats["phoenix95_approved_signals"],
+            "rejected_signals": self._stats["phoenix95_rejected_signals"],
+            "approval_rate": approval_rate,
+            "avg_pipeline_time_ms": self._stats["phoenix95_avg_pipeline_time"],
+            "recent_pipeline_count": len(self._stats["phoenix95_pipeline_times"])
+        }
+    
+    async def _health_check_worker(self):
+        """헬스체크 워커"""
+        while not self._shutdown:
+            try:
+                await asyncio.sleep(DATABASE_CONFIG["health_check_interval"])
+                if not self._shutdown:
+                    await self._perform_health_check()
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                log_safe('error', f"헬스체크 워커 오류: {e}")
+                await asyncio.sleep(5)
+    
+    async def _perform_health_check(self):
+        """헬스체크 수행"""
+        if self._shutdown:
+            return
+            
+        async with self._pool_lock:
+            self._stats["health_checks"] += 1
+            
+            healthy_connections = []
+            check_tasks = []
+            
+            pool_connections = list(self._pool)
+            self._pool.clear()
+            
+            for conn in pool_connections:
+                check_tasks.append(self._check_connection_health(conn))
+            
+            if check_tasks:
+                results = await asyncio.gather(*check_tasks, return_exceptions=True)
+                
+                for conn, result in zip(pool_connections, results):
+                    if isinstance(result, Exception):
+                        log_safe('warning', f"헬스체크 예외: {result}")
+                        await conn.close()
+                        self._stats["total_destroyed"] += 1
+                        self._stats["health_check_failures"] += 1
+                    elif result:
+                        healthy_connections.append(conn)
+                    else:
+                        await conn.close()
+                        self._stats["total_destroyed"] += 1
+                        self._stats["health_check_failures"] += 1
+            
+            self._pool = deque(healthy_connections)
+            self._stats["current_pool_size"] = len(self._pool)
+            
+            current_total = len(self._pool) + len(self._busy_connections)
+            if current_total < DATABASE_CONFIG["min_pool_size"]:
+                needed = DATABASE_CONFIG["min_pool_size"] - current_total
+                created = 0
+                
+                for _ in range(needed):
+                    try:
+                        new_conn = await self._create_connection_with_retry()
+                        if new_conn:
+                            self._pool.append(new_conn)
+                            self._stats["total_created"] += 1
+                            created += 1
+                    except Exception as e:
+                        log_safe('warning', f"최소 연결 수 보충 실패: {e}")
+                        break
+                
+                self._stats["current_pool_size"] = len(self._pool)
+                if created > 0:
+                    log_safe('info', f"최소 연결 수 보충: {created}/{needed}개 추가")
+    
+    async def _check_connection_health(self, conn: PooledConnection) -> bool:
+        """연결 헬스체크"""
+        try:
+            return await conn.ping()
+        except Exception:
+            return False
+    
+    async def _cleanup_worker(self):
+        """정리 워커"""
+        while not self._shutdown:
+            try:
+                await asyncio.sleep(60)
+                if not self._shutdown:
+                    await self._cleanup_idle_connections()
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                log_safe('error', f"정리 워커 오류: {e}")
+                await asyncio.sleep(5)
+    
+    async def _cleanup_idle_connections(self):
+        """유휴 연결 정리"""
+        if self._shutdown:
+            return
+            
+        async with self._pool_lock:
+            active_connections = []
+            cleaned_count = 0
+            
+            for conn in list(self._pool):
+                if conn.is_expired:
+                    await conn.close()
+                    cleaned_count += 1
+                    self._stats["total_destroyed"] += 1
+                else:
+                    active_connections.append(conn)
+            
+            self._pool = deque(active_connections)
+            self._stats["current_pool_size"] = len(self._pool)
+            
+            if cleaned_count > 0:
+                log_safe('info', f"유휴 연결 정리: {cleaned_count}개 제거")
+    
+    async def _stats_worker(self):
+        """통계 워커"""
+        while not self._shutdown:
+            try:
+                await asyncio.sleep(30)
+                if not self._shutdown:
+                    self._update_runtime_stats()
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                log_safe('error', f"통계 워커 오류: {e}")
+                await asyncio.sleep(5)
+    
+    def _update_runtime_stats(self):
+        """런타임 통계 업데이트"""
+        total_borrowed = self._stats["total_borrowed"]
+        total_returned = self._stats["total_returned"]
+        efficiency = (total_returned / max(total_borrowed, 1)) * 100
+        
+        total_created = self._stats["total_created"]
+        total_destroyed = self._stats["total_destroyed"]
+        active_connections = total_created - total_destroyed
+        
+        log_safe('debug', f"풀 통계 - 효율성: {efficiency:.1f}%, 활성 연결: {active_connections}")
+    
+    async def _cleanup_failed_initialization(self):
+        """초기화 실패 정리"""
+        log_safe('info', "초기화 실패 정리 시작...")
+        
+        for conn in list(self._pool):
+            try:
+                await conn.close()
+            except Exception:
+                pass
+        
+        self._pool.clear()
+        self._busy_connections.clear()
+    
+    async def close_all(self):
+        """모든 연결 종료"""
+        log_safe('info', "커넥션 풀 종료 시작...")
+        self._shutdown = True
+        
+        tasks = [self._health_check_task, self._cleanup_task, self._stats_task]
+        for task in tasks:
+            if task and not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+        
+        async with self._pool_lock:
+            close_tasks = []
+            for conn in self._pool:
+                close_tasks.append(conn.close())
+            
+            for conn in self._busy_connections:
+                close_tasks.append(conn.close())
+            
+            if close_tasks:
+                await asyncio.gather(*close_tasks, return_exceptions=True)
+            
+            self._pool.clear()
+            self._busy_connections.clear()
+        
+        log_safe('info', "[OK] 커넥션 풀 종료 완료")
+    
+    def get_stats(self) -> Dict:
+        """통계 반환"""
+        total_borrowed = self._stats["total_borrowed"]
+        total_returned = self._stats["total_returned"]
+        efficiency = (total_returned / max(total_borrowed, 1)) * 100
+        
+        return {
+            **self._stats,
+            "current_pool_size": len(self._pool),
+            "current_busy": len(self._busy_connections),
+            "efficiency_percent": round(efficiency, 2),
+            "active_connections": self._stats["total_created"] - self._stats["total_destroyed"],
+            "pool_config": {
+                "min_size": DATABASE_CONFIG["min_pool_size"],
+                "max_size": DATABASE_CONFIG["max_pool_size"],
+                "initial_size": DATABASE_CONFIG["pool_size"],
+                "idle_timeout": DATABASE_CONFIG["idle_timeout"],
+                "max_lifetime": DATABASE_CONFIG["max_lifetime"],
+                "max_concurrent_acquisitions": DATABASE_CONFIG["max_concurrent_acquisitions"]
+            },
+            "concurrency_control": {
+                "semaphore_permits": self._acquisition_semaphore._value,
+                "max_permits": DATABASE_CONFIG["max_concurrent_acquisitions"],
+                "semaphore_waits": self._stats["semaphore_waits"]
+            },
+            "webhook_stats": self.get_webhook_stats(),
+            "phoenix95_stats": self.get_phoenix95_stats()
+        }
+
+# === Phoenix95 메트릭 시스템 ===
+class Phoenix95Metrics:
+    """Phoenix95 파이프라인 성능 메트릭"""
+    
+    def __init__(self):
+        self.start_time = time.time()
+        self.total_requests = 0
+        self.successful_pipelines = 0
+        self.failed_pipelines = 0
+        self.rejected_signals = 0
+        self.phoenix95_approved = 0
+        self.avg_pipeline_time = 0.0
+        
+    def update_metrics(self, success: bool, pipeline_time: float = 0.0, 
+                      phoenix_approved: bool = False, rejected: bool = False):
+        """메트릭 업데이트"""
+        self.total_requests += 1
+        
+        if rejected:
+            self.rejected_signals += 1
+        elif success:
+            self.successful_pipelines += 1
+            # 평균 파이프라인 시간 업데이트
+            total_successful = self.successful_pipelines
+            self.avg_pipeline_time = (
+                (self.avg_pipeline_time * (total_successful - 1) + pipeline_time) / total_successful
+            )
+        else:
+            self.failed_pipelines += 1
+            
+        if phoenix_approved:
+            self.phoenix95_approved += 1
+    
+    def get_stats(self):
+        """통계 반환"""
+        uptime = time.time() - self.start_time
+        success_rate = (self.successful_pipelines / self.total_requests * 100 
+                       if self.total_requests > 0 else 0)
+        phoenix_approval_rate = (self.phoenix95_approved / self.total_requests * 100 
+                               if self.total_requests > 0 else 0)
+        
+        return {
+            "uptime_seconds": uptime,
+            "total_requests": self.total_requests,
+            "successful_pipelines": self.successful_pipelines,
+            "failed_pipelines": self.failed_pipelines,
+            "rejected_signals": self.rejected_signals,
+            "success_rate_percent": success_rate,
+            "phoenix95_approved": self.phoenix95_approved,
+            "phoenix_approval_rate_percent": phoenix_approval_rate,
+            "avg_pipeline_time_ms": self.avg_pipeline_time,
+            "requests_per_minute": self.total_requests / (uptime / 60) if uptime > 0 else 0
+        }
+
+# === 데이터베이스 매니저 (Phoenix95 통합) ===
+class DatabaseManager:
+    """최적화된 데이터베이스 매니저"""
+    
+    def __init__(self, database_url: str = "sqlite:///data/phoenix95_integrated.db"):
+        self.pool = ConnectionPool(database_url)
+        self._initialized = False
+    
+    async def init_database(self):
+        """데이터베이스 초기화"""
+        if self._initialized:
+            return
+        
+        try:
+            await self.pool.initialize()
+            self._initialized = True
+            log_safe('info', "[DB] 데이터베이스 초기화 완료")
+            
+        except Exception as e:
+            log_safe('error', f"데이터베이스 초기화 실패: {e}")
+            raise PoolInitializationException(f"데이터베이스 초기화 실패: {e}")
+    
+    async def save_signal(self, signal_data: SignalData, processed: bool = False, 
+                         success: bool = False, error_message: str = None,
+                         parsing_method: str = None, processing_time_ms: float = None,
+                         brain_analysis: Dict = None, phoenix_score: float = None,
+                         phoenix_approved: bool = False, pipeline_stage: str = None,
+                         pipeline_success: bool = False):
+        """신호 저장 (Phoenix95 통합)"""
+        try:
+            async with self.pool.get_connection() as db:
+                await db.execute('''
+                    INSERT INTO signals (
+                        signal_id, timestamp, symbol, action, price, confidence, source, 
+                        timeframe, volume, rsi, macd, alpha_score, z_score, 
+                        ml_signal, ml_confidence, smart_score, liquidity_score, market_regime,
+                        strategy, processed, success, error_message, raw_data, 
+                        parsing_method, processing_time_ms, brain_analysis_result,
+                        phoenix_score, phoenix_approved, pipeline_stage, pipeline_success
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ''', (
+                    signal_data.signal_id,
+                    signal_data.timestamp,
+                    signal_data.symbol,
+                    signal_data.action,
+                    signal_data.price,
+                    signal_data.confidence,
+                    signal_data.source,
+                    signal_data.timeframe,
+                    signal_data.volume,
+                    signal_data.rsi,
+                    signal_data.macd,
+                    signal_data.alpha_score,
+                    signal_data.z_score,
+                    signal_data.ml_signal,
+                    signal_data.ml_confidence,
+                    signal_data.smart_score,
+                    signal_data.liquidity_score,
+                    signal_data.market_regime,
+                    signal_data.strategy,
+                    processed,
+                    success,
+                    error_message,
+                    json.dumps(signal_data.to_dict()),
+                    parsing_method,
+                    processing_time_ms,
+                    json.dumps(brain_analysis) if brain_analysis else None,
+                    phoenix_score,
+                    phoenix_approved,
+                    pipeline_stage,
+                    pipeline_success
+                ))
+                await db.commit()
+                
+        except PoolException as e:
+            log_safe('error', f"[DB] 신호 저장 오류: {e}")
+            raise HTTPException(status_code=503, detail=f"데이터베이스 연결 문제: {e}")
+        except Exception as e:
+            log_safe('error', f"[DB] 신호 저장 오류: {e}")
+            raise HTTPException(status_code=500, detail=f"데이터베이스 오류: {e}")
+    
+    async def save_pipeline_log(self, signal_id: str, stage: str, status: str,
+                               stage_start_time: datetime, stage_end_time: datetime = None,
+                               processing_time_ms: float = None, input_data: dict = None,
+                               output_data: dict = None, error_message: str = None):
+        """파이프라인 로그 저장"""
+        try:
+            async with self.pool.get_connection() as db:
+                await db.execute('''
+                    INSERT INTO phoenix95_pipeline_logs (
+                        signal_id, stage, status, stage_start_time, stage_end_time,
+                        processing_time_ms, input_data, output_data, error_message
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ''', (
+                    signal_id,
+                    stage,
+                    status,
+                    stage_start_time.isoformat(),
+                    stage_end_time.isoformat() if stage_end_time else None,
+                    processing_time_ms,
+                    json.dumps(input_data) if input_data else None,
+                    json.dumps(output_data) if output_data else None,
+                    error_message
+                ))
+                await db.commit()
+        except Exception as e:
+            log_safe('warning', f"파이프라인 로그 저장 실패: {e}")
+    
+    async def save_webhook_log_optimized(self, client_ip: str, raw_data: str, parsing_method: str,
+                                       processing_time_ms: float, status: str, error_message: str = None,
+                                       brain_analysis_success: bool = False):
+        """성능 최적화된 웹훅 로그 저장"""
+        try:
+            if not WEBHOOK_CONFIG["enable_detailed_logging"]:
+                import random
+                if random.random() > WEBHOOK_CONFIG["log_sampling_rate"]:
+                    return
+            
+            async with self.pool.get_connection() as db:
+                await db.execute('''
+                    INSERT INTO webhook_logs (
+                        client_ip, raw_data_sample, parsing_method, processing_time_ms,
+                        status, error_message, brain_analysis_success
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ''', (
+                    client_ip,
+                    raw_data[:500] if raw_data else None,
+                    parsing_method,
+                    processing_time_ms,
+                    status,
+                    error_message,
+                    brain_analysis_success
+                ))
+                await db.commit()
+        except Exception as e:
+            log_safe('warning', f"웹훅 로그 저장 실패: {e}")
+    
+    async def get_signals_history(self, limit: int = 100) -> List[Dict]:
+        """신호 히스토리 조회"""
+        try:
+            async with self.pool.get_connection() as db:
+                async with db.execute('''
+                    SELECT * FROM signals 
+                    ORDER BY timestamp DESC 
+                    LIMIT ?
+                ''', (limit,)) as cursor:
+                    rows = await cursor.fetchall()
+                    columns = [desc[0] for desc in cursor.description]
+                    return [dict(zip(columns, row)) for row in rows]
+                    
+        except PoolException as e:
+            log_safe('error', f"[DB] 히스토리 조회 오류: {e}")
+            raise HTTPException(status_code=503, detail=f"데이터베이스 연결 문제: {e}")
+        except Exception as e:
+            log_safe('error', f"[DB] 히스토리 조회 오류: {e}")
+            return []
+    
+    async def get_phoenix95_analytics(self) -> Dict:
+        """Phoenix95 분석 통계"""
+        try:
+            async with self.pool.get_connection() as db:
+                # 전체 통계
+                async with db.execute('''
+                    SELECT 
+                        COUNT(*) as total_signals,
+                        COUNT(CASE WHEN phoenix_approved = 1 THEN 1 END) as approved_count,
+                        AVG(phoenix_score) as avg_phoenix_score,
+                        AVG(processing_time_ms) as avg_processing_time,
+                        COUNT(CASE WHEN pipeline_success = 1 THEN 1 END) as successful_pipelines
+                    FROM signals 
+                    WHERE phoenix_score IS NOT NULL
+                ''') as cursor:
+                    stats = await cursor.fetchone()
+                
+                # 심볼별 통계
+                async with db.execute('''
+                    SELECT 
+                        symbol,
+                        COUNT(*) as count,
+                        AVG(phoenix_score) as avg_score,
+                        COUNT(CASE WHEN phoenix_approved = 1 THEN 1 END) as approved
+                    FROM signals 
+                    WHERE phoenix_score IS NOT NULL
+                    GROUP BY symbol
+                    ORDER BY count DESC
+                    LIMIT 10
+                ''') as cursor:
+                    symbol_stats = await cursor.fetchall()
+                
+                return {
+                    "total_signals": stats[0] if stats else 0,
+                    "approved_count": stats[1] if stats else 0,
+                    "approval_rate": (stats[1] / stats[0] * 100) if stats and stats[0] > 0 else 0,
+                    "avg_phoenix_score": stats[2] if stats else 0,
+                    "avg_processing_time_ms": stats[3] if stats else 0,
+                    "successful_pipelines": stats[4] if stats else 0,
+                    "symbol_breakdown": [
+                        {
+                            "symbol": row[0],
+                            "count": row[1],
+                            "avg_score": row[2],
+                            "approved": row[3],
+                            "approval_rate": (row[3] / row[1] * 100) if row[1] > 0 else 0
+                        }
+                        for row in symbol_stats
+                    ]
+                }
+        except Exception as e:
+            log_safe('error', f"Phoenix95 분석 통계 조회 실패: {e}")
+            return {}
+    
+    def get_pool_stats(self) -> Dict:
+        """풀 통계 반환"""
+        return self.pool.get_stats()
+    
+    async def close(self):
+        """데이터베이스 연결 종료"""
+        await self.pool.close_all()
+
+# === Phoenix95 파이프라인 처리 함수들 ===
+
+def validate_signal_basic(signal: SignalData) -> bool:
+    """기본 신호 검증"""
+    try:
+        # 필수 필드 검증
+        if not signal.symbol or not signal.action or signal.price <= 0:
+            return False
+        
+        # 신뢰도 최소 기준
+        if signal.confidence < 0.5:
+            return False
+        
+        # 허용된 심볼 확인
+        if signal.symbol not in config.ALLOWED_SYMBOLS:
+            return False
+        
+        # 액션 검증
+        if signal.action.lower() not in ["buy", "sell", "long", "short"]:
+            return False
+        
+        return True
+        
+    except Exception as e:
+        log_safe('error', f"신호 검증 오류: {e}")
+        return False
+
+async def call_brain_service(signal: SignalData) -> Optional[Dict]:
+    """Brain Service 호출 (Phoenix95 분석)"""
+    
+    max_retries = config.MAX_RETRIES
+    retry_delay = config.RETRY_DELAY
+    
+    for attempt in range(max_retries):
+        try:
+            brain_data = signal.to_dict()
+            
+            async with aiohttp.ClientSession() as session:
+                async with session.post(
+                    f"{config.BRAIN_SERVICE_URL}/analyze",
+                    json=brain_data,
+                    timeout=aiohttp.ClientTimeout(total=config.SERVICE_TIMEOUT)
+                ) as response:
+                    
+                    if response.status == 200:
+                        result = await response.json()
+                        log_safe('info', f"[AI] Brain Service 호출 성공 (시도 {attempt + 1})")
+                        return result
+                    
+                    elif response.status == 503:  # Service Unavailable
+                        if attempt < max_retries - 1:
+                            await asyncio.sleep(retry_delay ** attempt)
+                            log_safe('warning', f"[AI] Brain Service 재시도 {attempt + 1}/{max_retries}")
+                            continue
+                    
+                    else:
+                        log_safe('error', f"[AI] Brain Service HTTP 오류: {response.status}")
+                        return None
+        
+        except asyncio.TimeoutError:
+            log_safe('warning', f"[AI] Brain Service 타임아웃 (시도 {attempt + 1})")
+            if attempt < max_retries - 1:
+                await asyncio.sleep(retry_delay ** attempt)
+                continue
+            
+        except Exception as e:
+            log_safe('error', f"[AI] Brain Service 호출 오류: {e}")
+            if attempt < max_retries - 1:
+                await asyncio.sleep(1)
+                continue
+    
+    log_safe('error', "[AI] Brain Service 호출 최종 실패")
+    return None
+
+async def send_pipeline_notification(notification_type: str, data: dict):
+    """파이프라인 상태 알림"""
+    
+    try:
+        notify_data = {
+            "type": notification_type,
+            "data": data,
+            "service": "webhook_server",
+            "timestamp": time.time()
+        }
+        
+        # 알림 타입별 우선순위 설정
+        priority_map = {
+            "pipeline_success": "MEDIUM",
+            "pipeline_error": "HIGH", 
+            "signal_rejected": "LOW",
+            "brain_analysis_failed": "HIGH",
+            "low_quality_signal": "LOW"
+        }
+        
+        priority = priority_map.get(notification_type, "MEDIUM")
+        notify_data["priority"] = priority
+        
+        # Notify Service 호출
+        async with aiohttp.ClientSession() as session:
+            async with session.post(
+                f"{config.NOTIFY_SERVICE_URL}/api/notification/system",
+                json=notify_data,
+                timeout=10
+            ) as response:
+                if response.status == 200:
+                    log_safe('debug', f"[NOTIFY] 알림 전송 성공: {notification_type}")
+                else:
+                    log_safe('warning', f"[NOTIFY] 알림 전송 실패: {response.status}")
+                    
+    except Exception as e:
+        log_safe('error', f"[NOTIFY] 알림 전송 오류: {e}")
+
+async def process_signal_pipeline(signal: SignalData, db_manager: DatabaseManager) -> Dict:
+    """완전한 신호 처리 파이프라인"""
+    
+    pipeline_start = time.time()
+    stage_start = datetime.now()
+    
+    try:
+        log_safe('info', f"[START] 파이프라인 시작: {signal.symbol} {signal.action}")
+        
+        # 1단계: 기본 신호 검증
+        await db_manager.save_pipeline_log(
+            signal.signal_id, "validation", "started", stage_start
+        )
+        
+        if not validate_signal_basic(signal):
+            stage_end = datetime.now()
+            processing_time = (stage_end - stage_start).total_seconds() * 1000
+            
+            await db_manager.save_pipeline_log(
+                signal.signal_id, "validation", "failed", stage_start, stage_end,
+                processing_time, signal.to_dict(), None, "기본 검증 실패"
+            )
+            
+            await send_pipeline_notification("signal_rejected", {
+                "signal": signal.to_dict(),
+                "reason": "기본 검증 실패"
+            })
+            
+            return {"status": "rejected", "reason": "기본 검증 실패", "stage": "validation"}
+        
+        # 검증 성공 로그
+        stage_end = datetime.now()
+        processing_time = (stage_end - stage_start).total_seconds() * 1000
+        await db_manager.save_pipeline_log(
+            signal.signal_id, "validation", "success", stage_start, stage_end, processing_time
+        )
+        
+        # 2단계: Brain Service (Phoenix95 분석) 호출
+        stage_start = datetime.now()
+        await db_manager.save_pipeline_log(
+            signal.signal_id, "brain_analysis", "started", stage_start
+        )
+        
+        brain_result = await call_brain_service(signal)
+        stage_end = datetime.now()
+        processing_time = (stage_end - stage_start).total_seconds() * 1000
+        
+        if not brain_result or brain_result.get("status") != "success":
+            await db_manager.save_pipeline_log(
+                signal.signal_id, "brain_analysis", "failed", stage_start, stage_end,
+                processing_time, signal.to_dict(), brain_result, "Phoenix95 분석 실패"
+            )
+            
+            await send_pipeline_notification("brain_analysis_failed", {
+                "signal": signal.to_dict(),
+                "error": brain_result.get("error", "분석 실패") if brain_result else "서비스 응답 없음"
+            })
+            
+            return {"status": "failed", "reason": "Phoenix95 분석 실패", "stage": "brain_analysis"}
+        
+        # Brain 분석 성공 로그
+        await db_manager.save_pipeline_log(
+            signal.signal_id, "brain_analysis", "success", stage_start, stage_end,
+            processing_time, signal.to_dict(), brain_result
+        )
+        
+        # 3단계: Phoenix95 점수 검증 (85점 이상만 통과)
+        stage_start = datetime.now()
+        analysis = brain_result.get("analysis", {})
+        phoenix_score = analysis.get("phoenix_score", 0)
+        
+        if phoenix_score < config.PHOENIX95_CONFIG["score_threshold"]:
+            stage_end = datetime.now()
+            processing_time = (stage_end - stage_start).total_seconds() * 1000
+            
+            await db_manager.save_pipeline_log(
+                signal.signal_id, "phoenix_scoring", "failed", stage_start, stage_end,
+                processing_time, {"phoenix_score": phoenix_score}, None, 
+                f"Phoenix95 점수 부족: {phoenix_score}"
+            )
+            
+            await send_pipeline_notification("low_quality_signal", {
+                "signal": signal.to_dict(),
+                "phoenix_score": phoenix_score,
+                "threshold": config.PHOENIX95_CONFIG["score_threshold"]
+            })
+            
+            return {
+                "status": "filtered", 
+                "reason": f"Phoenix95 점수 부족: {phoenix_score}",
+                "stage": "phoenix_scoring"
+            }
+        
+        # Phoenix95 승인 성공
+        stage_end = datetime.now()
+        processing_time = (stage_end - stage_start).total_seconds() * 1000
+        await db_manager.save_pipeline_log(
+            signal.signal_id, "phoenix_scoring", "success", stage_start, stage_end,
+            processing_time, {"phoenix_score": phoenix_score}, {"approved": True}
+        )
+        
+        # 4단계: 성공적인 파이프라인 완료 알림
+        total_pipeline_time = (time.time() - pipeline_start) * 1000
+        await send_pipeline_notification("pipeline_success", {
+            "signal": signal.to_dict(),
+            "analysis": analysis,
+            "pipeline_time_ms": total_pipeline_time,
+            "phoenix_score": phoenix_score
+        })
+        
+        # 데이터베이스에 최종 결과 저장
+        await db_manager.save_signal(
+            signal,
+            processed=True,
+            success=True,
+            parsing_method="phoenix95_pipeline",
+            processing_time_ms=total_pipeline_time,
+            brain_analysis=brain_result,
+            phoenix_score=phoenix_score,
+            phoenix_approved=True,
+            pipeline_stage="completed",
+            pipeline_success=True
+        )
+        
+        log_safe('info', f"[OK] 파이프라인 완료: {signal.symbol} Phoenix95({phoenix_score}점) {total_pipeline_time:.1f}ms")
+        
+        return {
+            "status": "success",
+            "pipeline": "completed",
+            "phoenix_score": phoenix_score,
+            "execution_time_ms": total_pipeline_time,
+            "next_service": "brain_to_risk_to_execute",
+            "analysis": analysis
+        }
+        
+    except Exception as e:
+        # 파이프라인 오류 알림
+        total_pipeline_time = (time.time() - pipeline_start) * 1000
+        
+        await db_manager.save_pipeline_log(
+            signal.signal_id, "pipeline_error", "failed", stage_start, datetime.now(),
+            total_pipeline_time, signal.to_dict(), None, str(e)
+        )
+        
+        await send_pipeline_notification("pipeline_error", {
+            "signal": signal.to_dict(),
+            "error": str(e),
+            "traceback": traceback.format_exc()
+        })
+        
+        log_safe('error', f"[ERROR] 파이프라인 오류: {e}")
+        return {"status": "error", "message": str(e), "stage": "pipeline_error"}
+
+async def check_dependent_services() -> Dict:
+    """의존 서비스 상태 확인"""
+    services = {
+        "brain_service": config.BRAIN_SERVICE_URL,
+        "notify_service": config.NOTIFY_SERVICE_URL,
+        "risk_manager": config.RISK_MANAGER_URL,
+        "execution_service": config.EXECUTION_SERVICE_URL
+    }
+    
+    status = {}
+    
+    for service_name, service_url in services.items():
+        try:
+            async with aiohttp.ClientSession() as session:
+                async with session.get(f"{service_url}/health", timeout=5) as response:
+                    if response.status == 200:
+                        response_data = await response.json()
+                        status[service_name] = {
+                            "status": "healthy",
+                            "response_code": response.status,
+                            "version": response_data.get("version", "unknown"),
+                            "uptime": response_data.get("uptime", "unknown")
+                        }
+                    else:
+                        status[service_name] = {
+                            "status": "unhealthy",
+                            "response_code": response.status,
+                            "error": f"HTTP {response.status}"
+                        }
+        except asyncio.TimeoutError:
+            status[service_name] = {
+                "status": "timeout",
+                "error": "연결 타임아웃"
+            }
+        except Exception as e:
+            status[service_name] = {
+                "status": "unreachable",
+                "error": str(e)
+            }
+    
+    return status
+
+# 시스템 메트릭 추가 (프로덕션 최적화)
+try:
+    import psutil
+    SYSTEM_MONITORING_AVAILABLE = True
+except ImportError:
+    SYSTEM_MONITORING_AVAILABLE = False
+    log_safe('warning', "psutil 패키지가 없어 시스템 모니터링이 비활성화됩니다")
+
+def get_system_metrics() -> Dict:
+    """시스템 메트릭 수집"""
+    if not SYSTEM_MONITORING_AVAILABLE:
+        return {"error": "psutil 패키지 필요"}
+    
+    try:
+        cpu_percent = psutil.cpu_percent(interval=0.1)
+        memory = psutil.virtual_memory()
+        disk = psutil.disk_usage('/')
+        
+        return {
+            "cpu_percent": cpu_percent,
+            "memory": {
+                "total": memory.total,
+                "available": memory.available,
+                "percent": memory.percent,
+                "used": memory.used
+            },
+            "disk": {
+                "total": disk.total,
+                "used": disk.used,
+                "free": disk.free,
+                "percent": (disk.used / disk.total) * 100
+            },
+            "load_average": psutil.getloadavg() if hasattr(psutil, 'getloadavg') else None
+        }
+    except Exception as e:
+        return {"error": f"메트릭 수집 실패: {e}"}
+
+# === 유틸리티 함수들 ===
+
+def clean_json_string(raw_text: str) -> str:
+    """JSON 문자열 정리"""
+    text = raw_text.strip()
+    
+    text = re.sub(r'([{,]\s*)([a-zA-Z_][a-zA-Z0-9_]*)\s*:', r'\1"\2":', text)
+    text = text.replace("'", '"')
+    text = re.sub(r',\s*}', '}', text)
+    text = re.sub(r',\s*]', ']', text)
+    text = re.sub(r',\s*,', ',', text)
+    text = text.replace('\\"', '"').replace('\\n', ' ').replace('\\t', ' ')
+    text = re.sub(r'[\x00-\x1f\x7f-\x9f]', '', text)
+    
+    return text
+
+def create_signal_from_webhook(webhook_data: dict) -> SignalData:
+    """웹훅 데이터로부터 SignalData 생성"""
+    
+    # 필드 매핑
+    field_mappings = {
+        'symbol': ['ticker', 'asset', 'pair', 'market'],
+        'action': ['side', 'direction', 'signal', 'type'],
+        'price': ['close', 'current_price', 'entry', 'value']
+    }
+    
+    # 기본값 적용
+    for primary_field, alternatives in field_mappings.items():
+        if primary_field not in webhook_data:
+            for alt in alternatives:
+                if alt in webhook_data:
+                    webhook_data[primary_field] = webhook_data[alt]
+                    break
+    
+    # 액션 정규화
+    action = str(webhook_data.get('action', '')).lower().strip()
+    if action in ['buy', 'long', '1', 'true', 'up']:
+        action = 'buy'
+    elif action in ['sell', 'short', '0', 'false', 'down']:
+        action = 'sell'
+    
+    # SignalData 생성
+    signal_id = webhook_data.get("signal_id", f"WH_{int(time.time()*1000)}")
+    
+    signal = SignalData(
+        signal_id=signal_id,
+        symbol=str(webhook_data.get("symbol", "")).upper().strip(),
+        action=action,
+        price=float(webhook_data.get("price", 0)),
+        confidence=float(webhook_data.get("confidence", 0.8)),
+        timestamp=webhook_data.get("timestamp", datetime.now().isoformat()),
+        alpha_score=webhook_data.get("alpha_score"),
+        rsi=webhook_data.get("rsi"),
+        macd=webhook_data.get("macd"),
+        volume=webhook_data.get("volume"),
+        z_score=webhook_data.get("z_score"),
+        ml_signal=webhook_data.get("ml_signal"),
+        ml_confidence=webhook_data.get("ml_confidence"),
+        smart_score=webhook_data.get("smart_score"),
+        liquidity_score=webhook_data.get("liquidity_score"),
+        market_regime=webhook_data.get("market_regime"),
+        timeframe=webhook_data.get("timeframe", "1h"),
+        strategy=webhook_data.get("strategy", "PHOENIX95_HEDGE_FUND_V7"),
+        source=webhook_data.get("source", "TradingView")
+    )
+    
+    return signal
+
+# === FastAPI 앱 설정 ===
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """앱 생명주기 관리"""
+    log_safe('info', "[START] Phoenix 95 V4.5 Integrated Final 시작")
+    try:
+        await db_manager.init_database()
+    except PoolInitializationException as e:
+        log_safe('critical', f"초기화 실패로 서버 종료: {e}")
+        raise
+    yield
+    log_safe('info', "[STOP] Phoenix 95 V4.5 Integrated Final 종료")
+    await db_manager.close()
+
+app = FastAPI(
+    title="Phoenix95 Main Webhook Server - Integrated Final",
+    description="Phoenix95 통합 시스템의 핵심 진입점 - 모든 문제점 완전 해결",
+    version="4.5.0-INTEGRATED-FINAL",
+    lifespan=lifespan
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+db_manager = DatabaseManager(DATABASE_CONFIG["database_url"])
+phoenix95_metrics = Phoenix95Metrics()
+
+# === 웹훅 엔드포인트 ===
+@app.post("/webhook")
+async def handle_webhook_integrated_final(request: Request):
+    """최종 통합 웹훅 처리 - Phoenix95 파이프라인"""
+    start_time = time.time()
+    client_ip = request.client.host
+    db_manager.pool.increment_webhook_stat("webhook_total_requests")
+    db_manager.pool.increment_phoenix95_stat("phoenix95_total_pipelines")
+    
+    try:
+        # 웹훅 데이터 수신
+        try:
+            webhook_data = await request.json()
+            raw_text = json.dumps(webhook_data)
+            parsing_method = "direct_json"
+            methods_tried = ["direct_json"]
+        except Exception as e:
+            body_bytes = await request.body()
+            raw_text = body_bytes.decode('utf-8') if body_bytes else ""
+            webhook_data = {}
+            parsing_method = "body_fallback"
+            methods_tried = ["direct_json_failed"]
+        
+        log_safe('info', f"[IN] 웹훅 수신 from {client_ip}: {raw_text[:100]}...")
+        
+        # JSON 파싱이 실패한 경우 추가 시도
+        if not webhook_data and raw_text:
+            try:
+                webhook_data = json.loads(raw_text)
+                parsing_method = "secondary_json"
+                methods_tried.append("secondary_json")
+                log_safe('info', "[OK] 2차 JSON 파싱 성공")
+            except json.JSONDecodeError:
+                methods_tried.append("secondary_json_failed")
+                log_safe('debug', "2차 JSON 파싱도 실패")
+        
+        if not webhook_data:
+            db_manager.pool.increment_webhook_stat("webhook_parsing_errors")
+            db_manager.pool.increment_phoenix95_stat("phoenix95_failed_pipelines")
+            processing_time_ms = (time.time() - start_time) * 1000
+            
+            phoenix95_metrics.update_metrics(False, processing_time_ms, False, True)
+            
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "status": "parsing_error",
+                    "error": "JSON 파싱 실패",
+                    "processing_time_ms": processing_time_ms,
+                    "methods_tried": methods_tried
+                }
+            )
+        
+        db_manager.pool.increment_webhook_stat("webhook_parsing_successes")
+        
+        # SignalData 생성
+        try:
+            signal = create_signal_from_webhook(webhook_data)
+        except Exception as e:
+            db_manager.pool.increment_webhook_stat("webhook_validation_errors")
+            db_manager.pool.increment_phoenix95_stat("phoenix95_failed_pipelines")
+            processing_time_ms = (time.time() - start_time) * 1000
+            
+            phoenix95_metrics.update_metrics(False, processing_time_ms, False, True)
+            
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "status": "signal_creation_error",
+                    "error": f"SignalData 생성 실패: {e}",
+                    "processing_time_ms": processing_time_ms
+                }
+            )
+        
+        # 기본 유효성 검증
+        if not signal.is_valid():
+            db_manager.pool.increment_webhook_stat("webhook_validation_errors")
+            db_manager.pool.increment_phoenix95_stat("phoenix95_rejected_signals")
+            processing_time_ms = (time.time() - start_time) * 1000
+            
+            phoenix95_metrics.update_metrics(False, processing_time_ms, False, True)
+            
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "status": "validation_error",
+                    "error": "신호 데이터 유효성 검증 실패",
+                    "processing_time_ms": processing_time_ms,
+                    "signal_data": signal.to_dict()
+                }
+            )
+        
+        db_manager.pool.increment_webhook_stat("webhook_validation_successes")
+        
+        # Phoenix95 파이프라인 실행
+        pipeline_result = await process_signal_pipeline(signal, db_manager)
+        
+        # 파이프라인 결과에 따른 통계 업데이트
+        processing_time_ms = (time.time() - start_time) * 1000
+        db_manager.pool.increment_webhook_stat("webhook_total_requests", processing_time_ms)
+        
+        if pipeline_result["status"] == "success":
+            db_manager.pool.increment_phoenix95_stat("phoenix95_successful_pipelines", processing_time_ms)
+            db_manager.pool.increment_phoenix95_stat("phoenix95_approved_signals")
+            phoenix95_metrics.update_metrics(True, processing_time_ms, True, False)
+            
+        elif pipeline_result["status"] == "rejected" or pipeline_result["status"] == "filtered":
+            db_manager.pool.increment_phoenix95_stat("phoenix95_rejected_signals")
+            phoenix95_metrics.update_metrics(False, processing_time_ms, False, True)
+            
+        else:
+            db_manager.pool.increment_phoenix95_stat("phoenix95_failed_pipelines")
+            phoenix95_metrics.update_metrics(False, processing_time_ms, False, False)
+        
+        # 최적화된 로깅
+        await db_manager.save_webhook_log_optimized(
+            client_ip, raw_text, parsing_method, processing_time_ms, 
+            pipeline_result["status"], pipeline_result.get("reason"), 
+            pipeline_result["status"] == "success"
+        )
+        
+        # 응답 반환
+        response_data = {
+            "status": pipeline_result["status"],
+            "message": "Phoenix95 통합 웹훅 처리 완료",
+            "signal": signal.to_dict(),
+            "pipeline_result": pipeline_result,
+            "processing_info": {
+                "parsing_method": parsing_method,
+                "methods_tried": methods_tried,
+                "processing_time_ms": round(processing_time_ms, 2),
+                "client_ip": client_ip,
+                "phoenix95_integrated": True
+            },
+            "timestamp": time.time()
+        }
+        
+        log_safe('info', f"[OK] Phoenix95 웹훅 처리 완료 ({processing_time_ms:.2f}ms) - {pipeline_result['status']}")
+        
+        return JSONResponse(content=response_data)
+    
+    except Exception as e:
+        processing_time_ms = (time.time() - start_time) * 1000
+        error_message = str(e)
+        log_safe('error', f"[ERROR] 웹훅 처리 예상치 못한 오류: {error_message}")
+        
+        db_manager.pool.increment_webhook_stat("webhook_errors")
+        db_manager.pool.increment_phoenix95_stat("phoenix95_failed_pipelines")
+        phoenix95_metrics.update_metrics(False, processing_time_ms, False, False)
+        
+        await db_manager.save_webhook_log_optimized(
+            client_ip if 'client_ip' in locals() else "unknown",
+            raw_text if 'raw_text' in locals() else "N/A",
+            "error", processing_time_ms, "internal_error", str(e)
+        )
+        
+        return JSONResponse(
+            status_code=500,
+            content={
+                "status": "internal_error",
+                "error": "Unexpected error in Phoenix95 webhook processing",
+                "message": error_message,
+                "processing_time_ms": round(processing_time_ms, 2),
+                "timestamp": time.time()
+            }
+        )
+
+# === 헬스체크 엔드포인트 (프로덕션 최적화) ===
+@app.get("/health")
+async def health_check():
+    """향상된 헬스체크 - 시스템 메트릭 포함"""
+    start_time = time.time()
+    
+    try:
+        # 기본 상태
+        health_status = {
+            "status": "healthy",
+            "version": "4.5.0-INTEGRATED-FINAL",
+            "uptime_seconds": time.time() - phoenix95_metrics.start_time,
+            "timestamp": datetime.now().isoformat()
+        }
+        
+        # 데이터베이스 상태 확인
+        try:
+            async with db_manager.pool.get_connection(timeout=3) as db:
+                await db.execute("SELECT 1")
+                health_status["database"] = "healthy"
+        except Exception as e:
+            health_status["database"] = f"unhealthy: {e}"
+            health_status["status"] = "degraded"
+        
+        # 커넥션 풀 상태
+        pool_stats = db_manager.get_pool_stats()
+        health_status["connection_pool"] = {
+            "active": pool_stats["active_connections"],
+            "busy": pool_stats["current_busy"],
+            "efficiency": pool_stats["efficiency_percent"]
+        }
+        
+        # Phoenix95 메트릭
+        metrics = phoenix95_metrics.get_stats()
+        health_status["phoenix95_metrics"] = {
+            "total_requests": metrics["total_requests"],
+            "success_rate": metrics["success_rate_percent"],
+            "approval_rate": metrics["phoenix_approval_rate_percent"],
+            "avg_pipeline_time": metrics["avg_pipeline_time_ms"]
+        }
+        
+        # 시스템 메트릭 (psutil 사용 가능한 경우)
+        system_metrics = get_system_metrics()
+        health_status["system"] = system_metrics
+        
+        # 의존 서비스 상태 (간단 체크)
+        service_status = await check_dependent_services()
+        healthy_services = sum(1 for s in service_status.values() if s.get("status") == "healthy")
+        total_services = len(service_status)
+        
+        health_status["dependent_services"] = {
+            "healthy_count": healthy_services,
+            "total_count": total_services,
+            "services": service_status
+        }
+        
+        # 전체 상태 결정
+        if healthy_services < total_services:
+            health_status["status"] = "degraded"
+        
+        if health_status["database"] != "healthy":
+            health_status["status"] = "unhealthy"
+        
+        health_status["response_time_ms"] = (time.time() - start_time) * 1000
+        
+        return JSONResponse(content=health_status)
+        
+    except Exception as e:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "unhealthy",
+                "error": str(e),
+                "timestamp": datetime.now().isoformat(),
+                "response_time_ms": (time.time() - start_time) * 1000
+            }
+        )
+
+# === 대시보드 (Phoenix95 통합) ===
+@app.get("/")
+async def phoenix95_integrated_dashboard():
+    """Phoenix95 통합 대시보드 - Windows 안전"""
+    pool_stats = db_manager.get_pool_stats()
+    webhook_stats = pool_stats['webhook_stats']
+    phoenix95_stats = pool_stats['phoenix95_stats']
+    metrics_stats = phoenix95_metrics.get_stats()
+    service_status = await check_dependent_services()
+    phoenix95_analytics = await db_manager.get_phoenix95_analytics()
+    system_metrics = get_system_metrics()
+    
+    # 색상 결정
+    approval_rate = phoenix95_stats.get('approval_rate', 0)
+    approval_color = "#4caf50" if approval_rate >= 70 else "#ff9800" if approval_rate >= 50 else "#f44336"
+    
+    html = f'''
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <title>Phoenix95 Integrated Webhook Server - Final</title>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <style>
+            * {{ margin: 0; padding: 0; box-sizing: border-box; }}
+            body {{ 
+                font-family: 'Segoe UI', system-ui, sans-serif; 
+                background: linear-gradient(135deg, #0f0f23 0%, #1a1a2e 50%, #16213e 100%);
+                color: #fff; 
+                min-height: 100vh;
+                overflow-x: auto;
+            }}
+            .header {{ 
+                background: rgba(0,0,0,0.4); 
+                padding: 25px; 
+                text-align: center; 
+                border-bottom: 3px solid #00ff88;
+                backdrop-filter: blur(15px);
+            }}
+            .header h1 {{ 
+                font-size: 3.5em; 
+                background: linear-gradient(45deg, #00ff88, #00d4ff, #ff6b6b, #ffd700);
+                -webkit-background-clip: text;
+                -webkit-text-fill-color: transparent;
+                margin-bottom: 15px;
+                animation: glow 2s ease-in-out infinite alternate;
+            }}
+            @keyframes glow {{
+                from {{ text-shadow: 0 0 20px rgba(0,255,136,0.3); }}
+                to {{ text-shadow: 0 0 30px rgba(0,255,136,0.5), 0 0 40px rgba(0,212,255,0.3); }}
+            }}
+            .subtitle {{ color: #bbb; font-size: 1.4em; margin-bottom: 10px; }}
+            .version {{ color: #ffd700; font-size: 1.2em; margin-top: 10px; font-weight: bold; }}
+            .integrated-badge {{ 
+                background: linear-gradient(45deg, #00ff88, #00d4ff); 
+                color: #000; 
+                padding: 12px 30px; 
+                border-radius: 30px; 
+                font-size: 1.1em; 
+                margin: 15px;
+                display: inline-block;
+                font-weight: bold;
+                text-transform: uppercase;
+                box-shadow: 0 8px 25px rgba(0, 255, 136, 0.4);
+                animation: pulse 3s infinite;
+            }}
+            @keyframes pulse {{
+                0% {{ transform: scale(1); }}
+                50% {{ transform: scale(1.08); }}
+                100% {{ transform: scale(1); }}
+            }}
+            
+            .container {{ padding: 30px; max-width: 2000px; margin: 0 auto; }}
+            .stats-grid {{ 
+                display: grid; 
+                grid-template-columns: repeat(auto-fit, minmax(380px, 1fr)); 
+                gap: 25px; 
+                margin: 30px 0;
+            }}
+            .card {{ 
+                background: rgba(255,255,255,0.08); 
+                padding: 30px; 
+                border-radius: 20px; 
+                border: 2px solid rgba(255,255,255,0.1);
+                backdrop-filter: blur(15px);
+                transition: all 0.4s ease;
+                position: relative;
+                overflow: hidden;
+            }}
+            .card:hover {{ 
+                transform: translateY(-10px) scale(1.03); 
+                box-shadow: 0 30px 60px rgba(0,255,136,0.2);
+                border-color: rgba(0,255,136,0.4);
+            }}
+            .card::before {{
+                content: '';
+                position: absolute;
+                top: 0;
+                left: 0;
+                right: 0;
+                height: 4px;
+                background: linear-gradient(90deg, #00ff88, #00d4ff, #ff6b6b, #ffd700);
+            }}
+            .card-title {{ 
+                font-size: 1.5em; 
+                font-weight: 700; 
+                color: #00ff88; 
+                margin-bottom: 20px;
+                display: flex;
+                align-items: center;
+                gap: 12px;
+            }}
+            .card-value {{ 
+                font-size: 3.2em; 
+                font-weight: bold; 
+                margin-bottom: 15px;
+                background: linear-gradient(45deg, #fff, #ddd);
+                -webkit-background-clip: text;
+                -webkit-text-fill-color: transparent;
+                text-shadow: 0 0 20px rgba(255,255,255,0.3);
+            }}
+            .card-desc {{ color: #ccc; font-size: 1.1em; line-height: 1.6; }}
+            
+            .phoenix95-card {{
+                border: 3px solid #ffd700;
+                background: rgba(255, 215, 0, 0.15);
+                box-shadow: 0 0 30px rgba(255, 215, 0, 0.3);
+            }}
+            .phoenix95-card::before {{
+                background: linear-gradient(90deg, #ffd700, #ffed4e);
+            }}
+            
+            .pipeline-card {{
+                border: 3px solid #00ff88;
+                background: rgba(0, 255, 136, 0.15);
+                box-shadow: 0 0 30px rgba(0, 255, 136, 0.3);
+            }}
+            .pipeline-card::before {{
+                background: linear-gradient(90deg, #00ff88, #00d4ff);
+            }}
+            
+            .service-card {{
+                border: 2px solid #9b59b6;
+                background: rgba(155, 89, 182, 0.12);
+            }}
+            .service-card::before {{
+                background: linear-gradient(90deg, #9b59b6, #8e44ad);
+            }}
+            
+            .performance-card {{
+                border: 2px solid #e74c3c;
+                background: rgba(231, 76, 60, 0.12);
+            }}
+            .performance-card::before {{
+                background: linear-gradient(90deg, #e74c3c, #c0392b);
+            }}
+            
+            .system-card {{
+                border: 2px solid #3498db;
+                background: rgba(52, 152, 219, 0.12);
+            }}
+            .system-card::before {{
+                background: linear-gradient(90deg, #3498db, #2980b9);
+            }}
+            
+            .metric {{ color: #00ff88; font-weight: bold; }}
+            .warning {{ color: #f39c12; }}
+            .error {{ color: #e74c3c; }}
+            .success {{ color: #00ff88; }}
+            .info {{ color: #3498db; }}
+            .gold {{ color: #ffd700; }}
+            
+            .phoenix-score {{
+                background: linear-gradient(45deg, #ffd700, #ffed4e);
+                color: #000;
+                padding: 8px 15px;
+                border-radius: 20px;
+                font-weight: bold;
+                display: inline-block;
+                margin: 5px 0;
+            }}
+            
+            .service-status {{
+                display: grid;
+                grid-template-columns: 1fr 1fr;
+                gap: 15px;
+                margin: 15px 0;
+            }}
+            .status-item {{
+                padding: 10px;
+                border-radius: 10px;
+                background: rgba(255,255,255,0.1);
+            }}
+            .status-healthy {{ border-left: 4px solid #4caf50; }}
+            .status-unhealthy {{ border-left: 4px solid #f44336; }}
+            .status-timeout {{ border-left: 4px solid #ff9800; }}
+            .status-unreachable {{ border-left: 4px solid #9e9e9e; }}
+            
+            .symbol-breakdown {{
+                display: grid;
+                grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+                gap: 10px;
+                margin-top: 15px;
+            }}
+            .symbol-item {{
+                background: rgba(255,255,255,0.1);
+                padding: 10px;
+                border-radius: 8px;
+                text-align: center;
+            }}
+            
+            .footer {{ 
+                text-align: center; 
+                padding: 40px; 
+                color: #666; 
+                border-top: 2px solid rgba(255,255,255,0.1);
+                margin-top: 50px;
+                background: rgba(0,0,0,0.3);
+            }}
+        </style>
+        <script>
+            setTimeout(() => location.reload(), 15000);
+        </script>
+    </head>
+    <body>
+        <div class="header">
+            <h1>[PHOENIX] Phoenix95 Integrated Final</h1>
+            <div class="subtitle">완전 통합 시스템 - 프로덕션 최적화</div>
+            <div class="version">V4.5.0-INTEGRATED-FINAL <span class="integrated-badge">PHOENIX95 PRODUCTION</span></div>
+        </div>
+        
+        <div class="container">
+            <div class="stats-grid">
+                <div class="card phoenix95-card">
+                    <div class="card-title">[PHOENIX] Phoenix95 Quality Score</div>
+                    <div class="card-value">{phoenix95_stats.get('approval_rate', 0):.1f}%</div>
+                    <div class="card-desc">
+                        <span class="phoenix-score">{phoenix95_analytics.get('avg_phoenix_score', 0):.1f}점 평균</span><br>
+                        승인: <span class="success">{phoenix95_stats.get('approved_signals', 0):,}</span> | 
+                        거부: <span class="warning">{phoenix95_stats.get('rejected_signals', 0):,}</span><br>
+                        임계값: <span class="gold">{config.PHOENIX95_CONFIG['score_threshold']}점</span><br>
+                        총 파이프라인: <span class="info">{phoenix95_stats.get('total_pipelines', 0):,}</span>
+                    </div>
+                </div>
+                
+                <div class="card pipeline-card">
+                    <div class="card-title">[PIPELINE] Processing Performance</div>
+                    <div class="card-value">{phoenix95_stats.get('avg_pipeline_time_ms', 0):.1f}ms</div>
+                    <div class="card-desc">
+                        평균 파이프라인 시간<br>
+                        성공률: <span class="success">{phoenix95_stats.get('success_rate', 0):.1f}%</span><br>
+                        성공: <span class="success">{phoenix95_stats.get('successful_pipelines', 0):,}</span> | 
+                        실패: <span class="error">{phoenix95_stats.get('failed_pipelines', 0):,}</span><br>
+                        분당 처리: <span class="info">{metrics_stats.get('requests_per_minute', 0):.1f}</span>
+                    </div>
+                </div>
+                
+                <div class="card system-card">
+                    <div class="card-title">[SYSTEM] Server Metrics</div>
+                    <div class="card-value">{system_metrics.get('cpu_percent', 0):.1f}%</div>
+                    <div class="card-desc">
+                        CPU 사용률<br>
+                        메모리: <span class="info">{system_metrics.get('memory', {}).get('percent', 0):.1f}%</span> |
+                        디스크: <span class="info">{system_metrics.get('disk', {}).get('percent', 0):.1f}%</span><br>
+                        가용 메모리: <span class="success">{(system_metrics.get('memory', {}).get('available', 0) / 1024**3):.1f}GB</span><br>
+                        시스템 모니터링: <span class="{'success' if SYSTEM_MONITORING_AVAILABLE else 'warning'}">{'[ON]' if SYSTEM_MONITORING_AVAILABLE else '[OFF]'}</span>
+                    </div>
+                </div>
+                
+                <div class="card service-card">
+                    <div class="card-title">[CONN] Connection Pool Status</div>
+                    <div class="card-value">{pool_stats['current_pool_size']}</div>
+                    <div class="card-desc">
+                        사용 중: <span class="warning">{pool_stats['current_busy']}</span> | 
+                        효율성: <span class="gold">{pool_stats['efficiency_percent']:.1f}%</span><br>
+                        활성: <span class="info">{pool_stats['active_connections']}</span> | 
+                        최대: <span class="info">{pool_stats['pool_config']['max_size']}</span><br>
+                        스키마 v3: <span class="success">[OK] Phoenix95 완료</span><br>
+                        평균 획득시간: <span class="info">{pool_stats['avg_acquisition_time']*1000:.1f}ms</span>
+                    </div>
+                </div>
+                
+                <div class="card performance-card">
+                    <div class="card-title">[TARGET] Webhook Processing</div>
+                    <div class="card-value">{webhook_stats['total_requests']}</div>
+                    <div class="card-desc">
+                        총 요청 수<br>
+                        파싱 성공률: <span class="success">{webhook_stats['parsing']['success_rate']:.1f}%</span><br>
+                        검증 성공률: <span class="success">{webhook_stats['validation']['success_rate']:.1f}%</span><br>
+                        평균 처리시간: <span class="info">{webhook_stats['performance']['avg_processing_time_ms']:.1f}ms</span>
+                    </div>
+                </div>
+                
+                <div class="card service-card">
+                    <div class="card-title">[WEB] Dependent Services</div>
+                    <div class="card-value">{len([s for s in service_status.values() if s.get('status') == 'healthy'])}/{len(service_status)}</div>
+                    <div class="card-desc">
+                        정상 서비스 수<br>
+                        <div class="service-status">
+                            <div class="status-item status-{service_status.get('brain_service', {}).get('status', 'unreachable')}">
+                                Brain Service: <span class="{service_status.get('brain_service', {}).get('status', 'unreachable')}">{service_status.get('brain_service', {}).get('status', 'UNKNOWN').upper()}</span>
+                            </div>
+                            <div class="status-item status-{service_status.get('notify_service', {}).get('status', 'unreachable')}">
+                                Notify Service: <span class="{service_status.get('notify_service', {}).get('status', 'unreachable')}">{service_status.get('notify_service', {}).get('status', 'UNKNOWN').upper()}</span>
+                            </div>
+                            <div class="status-item status-{service_status.get('risk_manager', {}).get('status', 'unreachable')}">
+                                Risk Manager: <span class="{service_status.get('risk_manager', {}).get('status', 'unreachable')}">{service_status.get('risk_manager', {}).get('status', 'UNKNOWN').upper()}</span>
+                            </div>
+                            <div class="status-item status-{service_status.get('execution_service', {}).get('status', 'unreachable')}">
+                                Execution Service: <span class="{service_status.get('execution_service', {}).get('status', 'unreachable')}">{service_status.get('execution_service', {}).get('status', 'UNKNOWN').upper()}</span>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+                
+                <div class="card phoenix95-card">
+                    <div class="card-title">[STATS] Symbol Analytics</div>
+                    <div class="card-value">{len(phoenix95_analytics.get('symbol_breakdown', []))}</div>
+                    <div class="card-desc">
+                        활성 심볼 수<br>
+                        <div class="symbol-breakdown">
+                            {
+                                ''.join([f'''
+                                    <div class="symbol-item">
+                                        <strong>{symbol['symbol']}</strong><br>
+                                        {symbol['count']}건<br>
+                                        <span class="phoenix-score">{symbol['avg_score']:.1f}점</span>
+                                    </div>
+                                ''' for symbol in phoenix95_analytics.get('symbol_breakdown', [])[:8]])
+                            }
+                        </div>
+                    </div>
+                </div>
+                
+                <div class="card pipeline-card">
+                    <div class="card-title">[CONFIG] Phoenix95 Configuration</div>
+                    <div class="card-value">{config.PHOENIX95_CONFIG['score_threshold']}</div>
+                    <div class="card-desc">
+                        Phoenix95 점수 임계값<br>
+                        분석 타임아웃: <span class="info">{config.PHOENIX95_CONFIG['analysis_timeout']}s</span><br>
+                        ML 신호: <span class="{'success' if config.PHOENIX95_CONFIG['enable_ml_signals'] else 'warning'}">{'[ON]' if config.PHOENIX95_CONFIG['enable_ml_signals'] else '[OFF]'}</span><br>
+                        스마트 스코어링: <span class="{'success' if config.PHOENIX95_CONFIG['enable_smart_scoring'] else 'warning'}">{'[ON]' if config.PHOENIX95_CONFIG['enable_smart_scoring'] else '[OFF]'}</span><br>
+                        허용 심볼: <span class="info">{len(config.ALLOWED_SYMBOLS)}개</span>
+                    </div>
+                </div>
+            </div>
+        </div>
+        
+        <div class="footer">
+            <p>Phoenix95 Integrated Final V4.5.0 - 프로덕션 최적화 완료</p>
+            <p>© 2024 Phoenix95 Trading System - All Rights Reserved</p>
+        </div>
+    </body>
+    </html>
+    '''
+    
+    return HTMLResponse(content=html)
+
+# === API 엔드포인트들 ===
+@app.get("/api/signals/history")
+async def get_signals_history(limit: int = 100):
+    """신호 히스토리 API"""
+    try:
+        history = await db_manager.get_signals_history(limit)
+        return JSONResponse(content={
+            "status": "success",
+            "count": len(history),
+            "signals": history
+        })
+    except Exception as e:
+        return JSONResponse(
+            status_code=500,
+            content={"status": "error", "message": str(e)}
+        )
+
+@app.get("/api/stats/phoenix95")
+async def get_phoenix95_stats():
+    """Phoenix95 통계 API"""
+    try:
+        analytics = await db_manager.get_phoenix95_analytics()
+        pool_stats = db_manager.get_pool_stats()
+        metrics = phoenix95_metrics.get_stats()
+        
+        return JSONResponse(content={
+            "status": "success",
+            "analytics": analytics,
+            "pool_stats": pool_stats["phoenix95_stats"],
+            "metrics": metrics
+        })
+    except Exception as e:
+        return JSONResponse(
+            status_code=500,
+            content={"status": "error", "message": str(e)}
+        )
+
+@app.get("/api/stats/system")
+async def get_system_stats():
+    """시스템 통계 API"""
+    try:
+        system_metrics = get_system_metrics()
+        pool_stats = db_manager.get_pool_stats()
+        
+        return JSONResponse(content={
+            "status": "success",
+            "system_metrics": system_metrics,
+            "connection_pool": pool_stats,
+            "uptime": time.time() - phoenix95_metrics.start_time
+        })
+    except Exception as e:
+        return JSONResponse(
+            status_code=500,
+            content={"status": "error", "message": str(e)}
+        )
+
+# === 메인 실행 부분 ===
+if __name__ == "__main__":
+    # 환경변수에서 포트 설정
+    port = int(os.getenv("PHOENIX_PORT", "8107"))
+    host = os.getenv("PHOENIX_HOST", "0.0.0.0")
+    
+    log_safe('info', f"[START] Phoenix95 서버 시작: {host}:{port}")
+    
+    try:
+        uvicorn.run(
+            "main:app",
+            host=host,
+            port=port,
+            reload=False,  # 프로덕션에서는 reload 비활성화
+            access_log=True,
+            log_level="info",
+            workers=1  # 단일 워커로 시작 (DB 연결 풀 안정성)
+        )
+    except KeyboardInterrupt:
+        log_safe('info', "[STOP] Phoenix95 서버 수동 종료")
+    except Exception as e:
+        log_safe('critical', f"[CRITICAL] Phoenix95 서버 시작 실패: {e}")
+        sys.exit(1)

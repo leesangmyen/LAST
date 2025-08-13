@@ -1,0 +1,2546 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+⚡ Phoenix 95 V4 EXECUTE 서비스 - 완전 통합 거래 실행 엔진
+================================================================================
+
+🎯 핵심 기능:
+- Risk Service와 완전 연동
+- Notify Service 통합 알림
+- Phoenix95 분석 결과 활용
+- 20x 레버리지 거래 실행 (이솔레이티드 마진)
+- 2% 익절/손절 자동 설정
+- 실시간 포지션 모니터링 
+- Kelly Criterion 포지션 사이징
+- 3단계 리스크 검증 시스템
+- uvloop 성능 최적화
+
+🔥 포트: 8102
+🏛️ 등급: 헤지펀드급 거래 실행 시스템
+
+================================================================================
+"""
+
+import asyncio
+import aiohttp
+import json
+import time
+import logging
+import os
+import sys
+import uuid
+import numpy as np
+import psutil
+import uvloop
+from datetime import datetime, timedelta
+from typing import Dict, List, Optional, Tuple, Any
+from dataclasses import dataclass, asdict
+from collections import deque
+from decimal import Decimal
+import traceback
+import hashlib
+import hmac
+
+# FastAPI 및 관련 라이브러리
+from fastapi import FastAPI, HTTPException, BackgroundTasks, Request, Response
+from fastapi.responses import JSONResponse, HTMLResponse
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field, validator
+import uvicorn
+
+# ✅ 인코딩 해결
+os.environ['PYTHONIOENCODING'] = 'utf-8'
+if hasattr(sys.stdout, 'reconfigure'):
+    sys.stdout.reconfigure(encoding='utf-8', errors='ignore')
+
+# 로깅 설정
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s | Phoenix95-Execute | %(levelname)s | %(message)s',
+    handlers=[
+        logging.FileHandler('logs/execute_service.log', encoding='utf-8'),
+        logging.StreamHandler(sys.stdout)
+    ],
+    force=True
+)
+logger = logging.getLogger(__name__)
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#                              🔧 통합 설정 시스템 (보안 강화 버전)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+@dataclass
+class ExecuteServiceConfig:
+    """Execute Service 통합 설정 (환경변수 기반)"""
+    
+    # 🏛️ 헤지펀드급 거래 설정
+    LEVERAGE: int = int(os.getenv('LEVERAGE', '20'))
+    MARGIN_MODE: str = os.getenv('MARGIN_MODE', 'ISOLATED')
+    STOP_LOSS_PERCENT: float = float(os.getenv('STOP_LOSS_PERCENT', '0.02'))
+    TAKE_PROFIT_PERCENT: float = float(os.getenv('TAKE_PROFIT_PERCENT', '0.02'))
+    MAX_POSITION_SIZE: float = float(os.getenv('MAX_POSITION_SIZE', '0.02'))
+    MIN_CONFIDENCE: float = float(os.getenv('MIN_CONFIDENCE', '0.75'))
+    
+    # 🛡️ 리스크 관리
+    MAX_DAILY_LOSS: float = float(os.getenv('MAX_DAILY_LOSS', '0.2'))
+    MAX_POSITIONS: int = int(os.getenv('MAX_POSITIONS', '5'))
+    POSITION_TIMEOUT: int = int(os.getenv('POSITION_TIMEOUT', '86400'))
+    LIQUIDATION_BUFFER: float = float(os.getenv('LIQUIDATION_BUFFER', '0.1'))
+    
+    # 💰 Kelly Criterion 설정
+    KELLY_MAX_FRACTION: float = float(os.getenv('KELLY_MAX_FRACTION', '0.025'))
+    WIN_RATE_ADJUSTMENT: float = float(os.getenv('WIN_RATE_ADJUSTMENT', '0.85'))
+    PORTFOLIO_VALUE: float = float(os.getenv('PORTFOLIO_VALUE', '10000'))
+    
+    # 🚀 성능 설정
+    ORDER_TIMEOUT: int = int(os.getenv('ORDER_TIMEOUT', '30'))
+    PRICE_CHECK_INTERVAL: int = int(os.getenv('PRICE_CHECK_INTERVAL', '1'))
+    MONITOR_INTERVAL: int = int(os.getenv('MONITOR_INTERVAL', '3'))
+    
+    # 📡 서비스 연동 설정
+    RISK_SERVICE_URL: str = os.getenv('RISK_SERVICE_URL', 'http://localhost:8101')
+    NOTIFY_SERVICE_URL: str = os.getenv('NOTIFY_SERVICE_URL', 'http://localhost:8104')
+    BRAIN_SERVICE_URL: str = os.getenv('BRAIN_SERVICE_URL', 'http://localhost:8103')
+    SERVICE_TIMEOUT: int = int(os.getenv('SERVICE_TIMEOUT', '10'))
+    RETRY_DELAY: int = int(os.getenv('RETRY_DELAY', '2'))
+    MAX_RETRIES: int = int(os.getenv('MAX_RETRIES', '3'))
+    
+    # 🏦 바이낸스 API 설정 (보안)
+    BINANCE_API_KEY: str = os.getenv('BINANCE_API_KEY', '')
+    BINANCE_SECRET_KEY: str = os.getenv('BINANCE_SECRET_KEY', '')
+    BINANCE_TESTNET: bool = os.getenv('BINANCE_TESTNET', 'True').lower() == 'true'
+    
+    # 📱 텔레그램 설정 (보안)
+    TELEGRAM_TOKEN: str = os.getenv('TELEGRAM_TOKEN', '')
+    TELEGRAM_CHAT_ID: str = os.getenv('TELEGRAM_CHAT_ID', '')
+    
+    # 🏦 허용된 심볼
+    ALLOWED_SYMBOLS: List[str] = os.getenv(
+        'ALLOWED_SYMBOLS', 
+        'BTCUSDT,ETHUSDT,BNBUSDT,ADAUSDT,DOGEUSDT,XRPUSDT,SOLUSDT,AVAXUSDT,DOTUSDT,LINKUSDT,MATICUSDT,LTCUSDT,ATOMUSDT,NEARUSDT,FTMUSDT'
+    ).split(',')
+    
+    def __post_init__(self):
+        """설정 검증"""
+        # 필수 API 키 검증
+        if not self.BINANCE_API_KEY or not self.BINANCE_SECRET_KEY:
+            logger.warning("⚠️ 바이낸스 API 키가 설정되지 않았습니다. 시뮬레이션 모드로 실행됩니다.")
+            self.SIMULATION_MODE = True
+        else:
+            self.SIMULATION_MODE = False
+            logger.info("✅ 바이낸스 API 키 확인 완료")
+        
+        # 텔레그램 설정 검증
+        if not self.TELEGRAM_TOKEN or not self.TELEGRAM_CHAT_ID:
+            logger.warning("⚠️ 텔레그램 설정이 누락되었습니다. 백업 알림이 비활성화됩니다.")
+        
+        # 환경 표시
+        env_status = "TESTNET" if self.BINANCE_TESTNET else "MAINNET"
+        mode_status = "SIMULATION" if getattr(self, 'SIMULATION_MODE', False) else "LIVE"
+        logger.info(f"🌍 환경: {env_status} | 모드: {mode_status}")
+        
+        # 보안 검증
+        if self.LEVERAGE > 50:
+            logger.warning(f"⚠️ 과도한 레버리지 설정: {self.LEVERAGE}x")
+        
+        if self.MAX_DAILY_LOSS > 0.5:
+            logger.warning(f"⚠️ 과도한 일일 손실 한도: {self.MAX_DAILY_LOSS*100:.0f}%")
+
+# 설정 인스턴스 생성 및 검증
+try:
+    config = ExecuteServiceConfig()
+    logger.info("✅ Execute Service 설정 로드 완료")
+    
+    # 설정 요약 출력 (민감 정보 제외)
+    logger.info(f"   레버리지: {config.LEVERAGE}x ({config.MARGIN_MODE})")
+    logger.info(f"   손익: ±{config.STOP_LOSS_PERCENT*100:.0f}%")
+    logger.info(f"   포트폴리오: ${config.PORTFOLIO_VALUE:,}")
+    logger.info(f"   허용 심볼: {len(config.ALLOWED_SYMBOLS)}개")
+    
+except Exception as e:
+    logger.error(f"❌ 설정 로드 실패: {e}")
+    # 기본값으로 fallback
+    config = ExecuteServiceConfig()
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#                              📊 통합 데이터 모델
+# ═══════════════════════════════════════════════════════════════════════════════
+
+@dataclass
+class Phoenix95AnalysisResult:
+    """Phoenix95 분석 결과"""
+    phoenix_score: float = 0.0
+    risk_score: float = 0.5
+    kelly_fraction: float = 0.01
+    leverage_recommendation: int = 10
+    confidence_boost: float = 1.0
+    risk_warnings: List[str] = None
+    
+    def __post_init__(self):
+        if self.risk_warnings is None:
+            self.risk_warnings = []
+
+@dataclass
+class SignalData:
+    """표준 신호 데이터"""
+    signal_id: str
+    symbol: str
+    action: str
+    price: float
+    confidence: float
+    timestamp: float = 0.0
+    source: str = "unknown"
+    
+    def __post_init__(self):
+        if self.timestamp == 0.0:
+            self.timestamp = time.time()
+
+@dataclass
+class EnhancedTradingSignal(SignalData):
+    """Phoenix95 강화 거래 신호"""
+    phoenix95_score: float = 0.0
+    risk_score: float = 0.5
+    kelly_ratio: float = 0.01
+    leverage_recommendation: int = 10
+    service_chain: str = "unknown"
+
+@dataclass
+class Position:
+    """포지션 모델"""
+    position_id: str
+    signal_id: str
+    symbol: str
+    action: str
+    
+    # 거래 정보
+    entry_price: float
+    quantity: float
+    leverage: int
+    margin_required: float
+    
+    # 가격 정보
+    stop_loss_price: float
+    take_profit_price: float
+    liquidation_price: float
+    current_price: float = 0.0
+    
+    # P&L 정보
+    unrealized_pnl: float = 0.0
+    realized_pnl: float = 0.0
+    pnl_percentage: float = 0.0
+    roe: float = 0.0
+    
+    # Phoenix95 정보
+    phoenix95_score: float = 0.0
+    service_chain: str = "unknown"
+    
+    # 상태
+    status: str = "ACTIVE"
+    liquidation_risk: float = 0.0
+    created_at: float = 0.0
+    updated_at: float = 0.0
+    closed_at: Optional[float] = None
+    
+    def __post_init__(self):
+        if self.created_at == 0.0:
+            self.created_at = time.time()
+        if self.updated_at == 0.0:
+            self.updated_at = time.time()
+
+@dataclass
+class ExecutionResult:
+    """실행 결과 모델"""
+    execution_id: str
+    status: str
+    message: str
+    position: Optional[Position] = None
+    error_details: Optional[Dict] = None
+    execution_time_ms: float = 0.0
+    notified: bool = False
+    service_chain: str = "unknown"
+    timestamp: float = 0.0
+    
+    def __post_init__(self):
+        if self.timestamp == 0.0:
+            self.timestamp = time.time()
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#                              ⚡ 핵심 거래 실행 엔진 (통합버전)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+class Phoenix95ExecuteEngine:
+    """Phoenix 95 V4 통합 거래 실행 엔진"""
+    
+    def __init__(self):
+        self.active_positions: Dict[str, Position] = {}
+        self.position_history: List[Position] = []
+        self.daily_pnl = 0.0
+        self.total_trades = 0
+        self.successful_trades = 0
+        
+        # 성능 메트릭
+        self.execution_stats = {
+            "total_executions": 0,
+            "successful_executions": 0,
+            "failed_executions": 0,
+            "avg_execution_time": 0.0,
+            "total_volume": 0.0,
+            "current_positions": 0,
+            "daily_pnl": 0.0,
+            "win_rate": 0.0,
+            "notify_success_rate": 0.0
+        }
+        
+        # 리스크 추적
+        self.risk_metrics = {
+            "max_drawdown": 0.0,
+            "current_exposure": 0.0,
+            "margin_utilization": 0.0,
+            "liquidation_warnings": 0,
+            "phoenix95_boost_count": 0
+        }
+        
+        # 서비스 연결 상태
+        self.service_connections = {
+            "risk_service": "unknown",
+            "notify_service": "unknown",
+            "brain_service": "unknown"
+        }
+        
+        logger.info("⚡ Phoenix 95 V4 통합 거래 실행 엔진 초기화 완료")
+        logger.info(f"   설정: {config.LEVERAGE}x 레버리지, {config.MARGIN_MODE} 마진")
+        logger.info(f"   익절/손절: ±{config.TAKE_PROFIT_PERCENT*100:.0f}%")
+        logger.info(f"   서비스 연동: Risk({config.RISK_SERVICE_URL}), Notify({config.NOTIFY_SERVICE_URL})")
+    
+    # ═══════════════════════════════════════════════════════════════════════════
+    #                          🎯 메인 거래 실행 함수 (Risk Service 연동)
+    # ═══════════════════════════════════════════════════════════════════════════
+    
+    async def execute_trade_from_risk_service(self, request_data: Dict) -> ExecutionResult:
+        """Risk Service로부터 표준화된 거래 실행"""
+        execution_start = time.time()
+        execution_id = f"EXEC_{int(time.time()*1000)}_{uuid.uuid4().hex[:8]}"
+        
+        try:
+            # 표준 데이터 파싱
+            signal_data = request_data.get("signal_data", {})
+            phoenix_analysis = request_data.get("phoenix_analysis", {})
+            service_chain = request_data.get("service_chain", "unknown")
+            
+            logger.info(f"🚀 Risk Service 거래 실행 시작: {execution_id}")
+            logger.info(f"   서비스 체인: {service_chain}")
+            logger.info(f"   Phoenix95 점수: {phoenix_analysis.get('phoenix_score', 0):.1f}/95")
+            
+            # Enhanced 신호 생성
+            enhanced_signal = EnhancedTradingSignal(
+                signal_id=signal_data["signal_id"],
+                symbol=signal_data["symbol"],
+                action=signal_data["action"],
+                price=signal_data["price"],
+                confidence=signal_data["confidence"],
+                source=signal_data.get("source", "risk_service"),
+                phoenix95_score=phoenix_analysis.get("phoenix_score", 0),
+                risk_score=phoenix_analysis.get("risk_score", 0.5),
+                kelly_ratio=phoenix_analysis.get("kelly_fraction", 0.01),
+                leverage_recommendation=phoenix_analysis.get("leverage_recommendation", config.LEVERAGE),
+                service_chain=service_chain
+            )
+            
+            # 거래 실행 (기존 로직 + Phoenix95 강화)
+            result = await self._execute_enhanced_trade(enhanced_signal, execution_id, execution_start)
+            
+            # Notify Service 알림 전송
+            notification_success = await self._notify_execution_result(enhanced_signal, result)
+            result.notified = notification_success
+            
+            logger.info(f"✅ Risk Service 거래 실행 완료: {execution_id}")
+            logger.info(f"   상태: {result.status}")
+            logger.info(f"   알림: {'성공' if notification_success else '실패'}")
+            
+            return result
+            
+        except Exception as e:
+            logger.error(f"❌ Risk Service 거래 실행 실패: {e}")
+            
+            # 에러 알림
+            await self._notify_execution_error(request_data, str(e))
+            
+            return self._create_failed_result(
+                execution_id, f"Risk Service 실행 오류: {str(e)}", execution_start
+            )
+    
+    async def _execute_enhanced_trade(self, signal: EnhancedTradingSignal, 
+                                    execution_id: str, start_time: float) -> ExecutionResult:
+        """Phoenix95 강화 거래 실행"""
+        try:
+            # 1단계: 강화된 검증
+            validation = await self._enhanced_validation(signal)
+            if not validation["valid"]:
+                return self._create_failed_result(
+                    execution_id, f"강화 검증 실패: {validation['reason']}", start_time
+                )
+            
+            # 2단계: Phoenix95 기반 리스크 검증
+            risk_check = await self._phoenix95_risk_check(signal)
+            if not risk_check["approved"]:
+                return self._create_failed_result(
+                    execution_id, f"Phoenix95 리스크 검증 실패: {risk_check['reason']}", 
+                    start_time
+                )
+            
+            # 3단계: 강화된 Kelly Criterion
+            position_size = await self._calculate_phoenix95_kelly_size(signal)
+            if position_size <= 0:
+                return self._create_failed_result(
+                    execution_id, "Phoenix95 포지션 사이징 실패", start_time
+                )
+            
+            # 4단계: 동적 레버리지 계산
+            leverage_info = await self._calculate_dynamic_leverage(signal, position_size)
+            
+            # 5단계: 최적화된 바이낸스 거래 실행
+            order_result = await self._execute_optimized_binance_order(signal, leverage_info)
+            if not order_result["success"]:
+                return self._create_failed_result(
+                    execution_id, f"주문 실행 실패: {order_result['error']}", start_time
+                )
+            
+            # 6단계: 강화된 포지션 생성
+            position = await self._create_enhanced_position(
+                execution_id, signal, leverage_info, order_result
+            )
+            
+            # 7단계: 실시간 모니터링 시작 (Notify Service 연동)
+            asyncio.create_task(self._monitor_position_with_notifications(position))
+            
+            # 통계 업데이트
+            execution_time = (time.time() - start_time) * 1000
+            self._update_execution_stats(True, execution_time)
+            
+            # Phoenix95 보너스 카운트
+            if signal.phoenix95_score >= 85:
+                self.risk_metrics["phoenix95_boost_count"] += 1
+            
+            return ExecutionResult(
+                execution_id=execution_id,
+                status="SUCCESS",
+                message="Phoenix95 강화 거래 실행 성공",
+                position=position,
+                execution_time_ms=execution_time,
+                service_chain=f"{signal.service_chain}_execute"
+            )
+            
+        except Exception as e:
+            logger.error(f"❌ 강화 거래 실행 실패: {e}")
+            return self._create_failed_result(
+                execution_id, f"강화 실행 오류: {str(e)}", start_time
+            )
+    
+    # ═══════════════════════════════════════════════════════════════════════════
+    #                          🔍 Phoenix95 강화 검증 시스템
+    # ═══════════════════════════════════════════════════════════════════════════
+    
+    async def _enhanced_validation(self, signal: EnhancedTradingSignal) -> Dict:
+        """Phoenix95 강화 검증"""
+        try:
+            # 기본 검증
+            basic_result = await self._basic_validation(signal)
+            if not basic_result["valid"]:
+                return basic_result
+            
+            # Phoenix95 점수 검증
+            if signal.phoenix95_score > 0:
+                # 85점 이상이면 신뢰도 부스트
+                if signal.phoenix95_score >= 85:
+                    original_confidence = signal.confidence
+                    signal.confidence = min(0.95, signal.confidence * 1.1)
+                    logger.info(f"🔥 Phoenix95 고득점 부스트: {original_confidence:.1%} → {signal.confidence:.1%}")
+                
+                # 30점 미만이면 거부
+                elif signal.phoenix95_score < 30:
+                    return {
+                        "valid": False, 
+                        "reason": f"Phoenix95 점수 부족: {signal.phoenix95_score:.1f}/95"
+                    }
+            
+            # 서비스 체인 검증
+            if "risk" not in signal.service_chain.lower():
+                logger.warning(f"⚠️ 비표준 서비스 체인: {signal.service_chain}")
+            
+            return {"valid": True, "reason": "Phoenix95 강화 검증 통과"}
+            
+        except Exception as e:
+            return {"valid": False, "reason": f"강화 검증 오류: {e}"}
+    
+    async def _phoenix95_risk_check(self, signal: EnhancedTradingSignal) -> Dict:
+        """Phoenix95 기반 리스크 검증"""
+        try:
+            # 기본 리스크 체크
+            basic_risk = await self._comprehensive_risk_check(signal)
+            if not basic_risk["approved"]:
+                return basic_risk
+            
+            # Phoenix95 리스크 점수 기반 추가 검증
+            if signal.risk_score > 0.8:
+                return {
+                    "approved": False,
+                    "level": 4,
+                    "reason": f"Phoenix95 리스크 점수 위험: {signal.risk_score:.2f}"
+                }
+            
+            # 레버리지 추천 검증
+            if signal.leverage_recommendation > config.LEVERAGE * 1.5:
+                logger.warning(f"⚠️ 과도한 레버리지 추천: {signal.leverage_recommendation}x")
+                signal.leverage_recommendation = config.LEVERAGE
+            
+            # 시장 노출 검증
+            current_exposure = sum(pos.margin_required for pos in self.active_positions.values())
+            max_exposure = config.PORTFOLIO_VALUE * 0.5
+            
+            if current_exposure > max_exposure:
+                return {
+                    "approved": False,
+                    "level": 5,
+                    "reason": f"시장 노출 한도 초과: ${current_exposure:,.0f}/${max_exposure:,.0f}"
+                }
+            
+            return {
+                "approved": True,
+                "level": 0,
+                "reason": "Phoenix95 리스크 검증 통과"
+            }
+            
+        except Exception as e:
+            return {
+                "approved": False,
+                "level": -1,
+                "reason": f"Phoenix95 리스크 검증 오류: {e}"
+            }
+    
+    async def _calculate_phoenix95_kelly_size(self, signal: EnhancedTradingSignal) -> float:
+        """Phoenix95 강화 Kelly Criterion"""
+        try:
+            # 기본 Kelly 계산
+            base_kelly = await self._calculate_basic_kelly(signal)
+            
+            # Phoenix95 점수 기반 조정
+            phoenix_multiplier = 1.0
+            if signal.phoenix95_score > 0:
+                if signal.phoenix95_score >= 90:
+                    phoenix_multiplier = 1.4
+                elif signal.phoenix95_score >= 85:
+                    phoenix_multiplier = 1.3
+                elif signal.phoenix95_score >= 80:
+                    phoenix_multiplier = 1.2
+                elif signal.phoenix95_score >= 70:
+                    phoenix_multiplier = 1.1
+                elif signal.phoenix95_score < 40:
+                    phoenix_multiplier = 0.8
+                
+                logger.info(f"📊 Phoenix95 Kelly 조정: {signal.phoenix95_score:.1f}/95 → {phoenix_multiplier:.2f}x")
+            
+            # Risk Score 기반 추가 조정
+            risk_adjustment = max(0.5, 1.0 - signal.risk_score * 0.5)
+            
+            # Kelly 추천값 혼합 (40% 가중치)
+            if signal.kelly_ratio > 0:
+                mixed_kelly = (base_kelly * 0.6) + (signal.kelly_ratio * 0.4)
+                logger.info(f"🔄 Kelly 혼합: 기본 {base_kelly:.3f} + Phoenix95 {signal.kelly_ratio:.3f} = {mixed_kelly:.3f}")
+            else:
+                mixed_kelly = base_kelly
+            
+            # 최종 Kelly 적용
+            final_kelly = mixed_kelly * phoenix_multiplier * risk_adjustment
+            final_kelly = max(0.005, min(final_kelly, config.KELLY_MAX_FRACTION))
+            
+            position_size = config.PORTFOLIO_VALUE * final_kelly
+            
+            logger.info(f"💰 Phoenix95 Kelly 포지션 사이징:")
+            logger.info(f"   최종 Kelly: {final_kelly:.1%}")
+            logger.info(f"   포지션 크기: ${position_size:,.2f}")
+            logger.info(f"   Phoenix95 부스트: {phoenix_multiplier:.2f}x")
+            logger.info(f"   리스크 조정: {risk_adjustment:.2f}x")
+            
+            return position_size
+            
+        except Exception as e:
+            logger.error(f"❌ Phoenix95 Kelly 계산 실패: {e}")
+            return config.PORTFOLIO_VALUE * 0.01
+    
+    async def _calculate_basic_kelly(self, signal: EnhancedTradingSignal) -> float:
+        """기본 Kelly Criterion 계산"""
+        try:
+            win_rate = signal.confidence * config.WIN_RATE_ADJUSTMENT
+            avg_win = 1 + config.TAKE_PROFIT_PERCENT
+            avg_loss = 1 - config.STOP_LOSS_PERCENT
+            
+            win_loss_ratio = (avg_win - 1) / (1 - avg_loss)
+            kelly_fraction = (win_rate * win_loss_ratio - (1 - win_rate)) / win_loss_ratio
+            
+            return max(0.005, min(kelly_fraction, 0.05))
+            
+        except Exception as e:
+            logger.error(f"❌ 기본 Kelly 계산 실패: {e}")
+            return 0.01
+    
+    async def _calculate_dynamic_leverage(self, signal: EnhancedTradingSignal, 
+                                        position_size: float) -> Dict:
+        """동적 레버리지 계산"""
+        try:
+            # Phoenix95 추천 레버리지 고려
+            recommended_leverage = min(signal.leverage_recommendation, config.LEVERAGE)
+            
+            # 리스크 점수 기반 레버리지 조정
+            risk_leverage_factor = 1.0 - (signal.risk_score * 0.3)
+            final_leverage = int(recommended_leverage * risk_leverage_factor)
+            final_leverage = max(5, min(final_leverage, config.LEVERAGE))
+            
+            # 기존 계산 로직 + 동적 레버리지 적용
+            price = signal.price
+            action = signal.action.lower()
+            
+            actual_position_size = position_size * final_leverage
+            margin_required = position_size  # 실제 마진은 포지션 크기와 같음
+            quantity = actual_position_size / price
+            
+            # 청산가 계산 (동적 레버리지 반영)
+            liquidation_price = self._calculate_liquidation_price(price, action, final_leverage)
+            
+            # 손절/익절가 계산
+            if action in ["buy", "long"]:
+                stop_loss_price = price * (1 - config.STOP_LOSS_PERCENT)
+                take_profit_price = price * (1 + config.TAKE_PROFIT_PERCENT)
+            else:
+                stop_loss_price = price * (1 + config.STOP_LOSS_PERCENT)
+                take_profit_price = price * (1 - config.TAKE_PROFIT_PERCENT)
+            
+            logger.info(f"⚡ 동적 레버리지 계산:")
+            logger.info(f"   추천 레버리지: {signal.leverage_recommendation}x")
+            logger.info(f"   최종 레버리지: {final_leverage}x")
+            logger.info(f"   리스크 조정: {risk_leverage_factor:.2f}x")
+            
+            return {
+                "leverage": final_leverage,
+                "position_size": position_size,
+                "actual_position_size": actual_position_size,
+                "margin_required": margin_required,
+                "quantity": quantity,
+                "liquidation_price": liquidation_price,
+                "stop_loss_price": stop_loss_price,
+                "take_profit_price": take_profit_price,
+                "margin_ratio": margin_required / config.PORTFOLIO_VALUE,
+                "phoenix95_recommendation": signal.leverage_recommendation,
+                "risk_adjustment_factor": risk_leverage_factor
+            }
+            
+        except Exception as e:
+            logger.error(f"❌ 동적 레버리지 계산 실패: {e}")
+            return {}
+    
+# ═══════════════════════════════════════════════════════════════════════════
+    #                          💰 최적화된 거래 실행
+# ═══════════════════════════════════════════════════════════════════════════
+    
+    async def _execute_optimized_binance_order(self, signal: EnhancedTradingSignal, 
+                                     leverage_info: Dict) -> Dict:
+        """실제 바이낸스 선물 거래 실행 (API 연동)"""
+        try:
+            start_time = time.time()
+            
+            # 시뮬레이션 모드 체크
+            if getattr(config, 'SIMULATION_MODE', False):
+                return await self._execute_simulation_order(signal, leverage_info, start_time)
+            
+            # 바이낸스 클라이언트 초기화 (비동기)
+            binance_client = await self._get_binance_client()
+            if not binance_client:
+                return {"success": False, "error": "바이낸스 클라이언트 초기화 실패"}
+            
+            try:
+                # 병렬 처리로 성능 향상
+                tasks = [
+                    self._validate_binance_market_conditions(binance_client, signal.symbol),
+                    self._check_binance_account_balance(binance_client, leverage_info["margin_required"]),
+                    self._get_binance_optimal_price(binance_client, signal.symbol)
+                ]
+                
+                # 병렬 실행
+                results = await asyncio.gather(*tasks, return_exceptions=True)
+                
+                # 결과 검증
+                market_ok, balance_ok, optimal_price = results
+                if isinstance(market_ok, Exception) or not market_ok:
+                    await binance_client.close_connection()
+                    return {"success": False, "error": f"시장 조건 불량: {market_ok if isinstance(market_ok, Exception) else '시장 닫힘'}"}
+                
+                if isinstance(balance_ok, Exception) or not balance_ok:
+                    await binance_client.close_connection()
+                    return {"success": False, "error": f"잔고 부족: {balance_ok if isinstance(balance_ok, Exception) else '마진 부족'}"}
+                
+                if isinstance(optimal_price, Exception):
+                    logger.warning(f"⚠️ 최적 가격 조회 실패, 신호 가격 사용: {optimal_price}")
+                    optimal_price = signal.price
+                
+                # 레버리지 설정 (바이낸스 선물)
+                await self._set_binance_leverage(binance_client, signal.symbol, leverage_info["leverage"])
+                
+                # 마진 모드 설정
+                await self._set_binance_margin_mode(binance_client, signal.symbol, config.MARGIN_MODE)
+                
+                # 슬리피지 최적화
+                slippage = self._calculate_optimal_slippage(signal, leverage_info)
+                if signal.action.lower() in ["buy", "long"]:
+                    execution_price = optimal_price * (1 + slippage)
+                else:
+                    execution_price = optimal_price * (1 - slippage)
+                
+                # 실제 바이낸스 선물 주문 실행
+                order_result = await self._place_binance_futures_order(
+                    binance_client, signal, leverage_info, execution_price
+                )
+                
+                execution_time = (time.time() - start_time) * 1000
+                
+                if order_result["success"]:
+                    logger.info(f"💰 바이낸스 선물 주문 실행 성공:")
+                    logger.info(f"   주문 ID: {order_result['order_id']}")
+                    logger.info(f"   실행가: ${order_result['avg_price']:,.2f}")
+                    logger.info(f"   수량: {order_result['executed_qty']:.6f}")
+                    logger.info(f"   수수료: ${order_result['commission']:.4f}")
+                    logger.info(f"   실행 시간: {execution_time:.1f}ms")
+                    
+                    # 초고속 실행 보너스
+                    if execution_time < 100:
+                        logger.info(f"⚡ 초고속 실행 달성: {execution_time:.1f}ms")
+                    
+                    return {
+                        "success": True,
+                        "order_id": order_result["order_id"],
+                        "execution_price": order_result["avg_price"],
+                        "executed_qty": order_result["executed_qty"],
+                        "commission": order_result["commission"],
+                        "slippage": slippage,
+                        "execution_time_ms": execution_time,
+                        "optimized": True,
+                        "exchange": "binance_futures",
+                        "timestamp": time.time()
+                    }
+                else:
+                    return {
+                        "success": False,
+                        "error": f"바이낸스 주문 실패: {order_result['error']}"
+                    }
+                    
+            finally:
+                # 연결 정리
+                await binance_client.close_connection()
+                    
+        except Exception as e:
+            logger.error(f"❌ 바이낸스 주문 실행 중 오류: {e}")
+            return {
+                "success": False,
+                "error": f"바이낸스 API 오류: {str(e)}"
+            }
+
+    async def _get_binance_client(self):
+        """바이낸스 비동기 클라이언트 생성"""
+        try:
+            from binance import AsyncClient
+            
+            if config.BINANCE_TESTNET:
+                client = await AsyncClient.create(
+                    api_key=config.BINANCE_API_KEY,
+                    api_secret=config.BINANCE_SECRET_KEY,
+                    testnet=True
+                )
+            else:
+                client = await AsyncClient.create(
+                    api_key=config.BINANCE_API_KEY,
+                    api_secret=config.BINANCE_SECRET_KEY
+                )
+            
+            # 연결 테스트
+            server_time = await client.get_server_time()
+            logger.info(f"✅ 바이낸스 연결 성공 (서버 시간: {datetime.fromtimestamp(server_time['serverTime']/1000)})")
+            
+            return client
+            
+        except ImportError:
+            logger.error("❌ python-binance 라이브러리가 설치되지 않았습니다: pip install python-binance")
+            return None
+        except Exception as e:
+            logger.error(f"❌ 바이낸스 클라이언트 생성 실패: {e}")
+            return None
+
+    async def _validate_binance_market_conditions(self, client, symbol: str) -> bool:
+        """실제 바이낸스 시장 조건 검증"""
+        try:
+            # 선물 거래 상태 확인
+            exchange_info = await client.futures_exchange_info()
+            symbol_info = next((s for s in exchange_info['symbols'] if s['symbol'] == symbol), None)
+            
+            if not symbol_info:
+                logger.error(f"❌ 심볼을 찾을 수 없습니다: {symbol}")
+                return False
+            
+            if symbol_info['status'] != 'TRADING':
+                logger.error(f"❌ 거래 중단된 심볼: {symbol} (상태: {symbol_info['status']})")
+                return False
+            
+            # 24시간 거래량 확인
+            ticker = await client.futures_ticker(symbol=symbol)
+            volume_24h = float(ticker['volume'])
+            
+            if volume_24h < 1000:  # 최소 거래량 체크
+                logger.warning(f"⚠️ 낮은 거래량: {symbol} (24h: {volume_24h:,.0f})")
+            
+            return True
+            
+        except Exception as e:
+            logger.error(f"❌ 시장 조건 검증 실패: {e}")
+            return False
+
+    async def _check_binance_account_balance(self, client, required_margin: float) -> bool:
+        """실제 바이낸스 계정 잔고 확인"""
+        try:
+            # 선물 계정 정보 조회
+            account_info = await client.futures_account()
+            
+            # 사용 가능한 USDT 잔고
+            available_balance = float(account_info['availableBalance'])
+            
+            if available_balance < required_margin:
+                logger.error(f"❌ 잔고 부족: 필요 ${required_margin:,.2f} > 가용 ${available_balance:,.2f}")
+                return False
+            
+            logger.info(f"✅ 잔고 확인: ${available_balance:,.2f} (필요: ${required_margin:,.2f})")
+            return True
+            
+        except Exception as e:
+            logger.error(f"❌ 잔고 확인 실패: {e}")
+            return False
+        
+        logger.info(f"✅ 잔고 확인: ${available_balance:,.2f} (필요: ${required_margin:,.2f})")
+        return True
+        
+    except Exception as e:
+        logger.error(f"❌ 잔고 확인 실패: {e}")
+        return False
+
+    async def _get_binance_optimal_price(self, client, symbol: str) -> float:
+        """실제 바이낸스 최적 가격 조회"""
+        try:
+            # 현재 시장가 조회
+            ticker = await client.futures_symbol_ticker(symbol=symbol)
+            current_price = float(ticker['price'])
+            
+            # 주문서 조회 (더 정확한 가격)
+            order_book = await client.futures_order_book(symbol=symbol, limit=5)
+            
+            best_bid = float(order_book['bids'][0][0])
+            best_ask = float(order_book['asks'][0][0])
+            
+            # 중간 가격 사용
+            optimal_price = (best_bid + best_ask) / 2
+            
+            logger.info(f"📊 {symbol} 가격 정보:")
+            logger.info(f"   현재가: ${current_price:,.2f}")
+            logger.info(f"   최고 매수: ${best_bid:,.2f}")
+            logger.info(f"   최고 매도: ${best_ask:,.2f}")
+            logger.info(f"   최적가: ${optimal_price:,.2f}")
+            
+            return optimal_price
+            
+        except Exception as e:
+            logger.error(f"❌ 최적 가격 조회 실패: {e}")
+            raise e
+
+    async def _set_binance_leverage(self, client, symbol: str, leverage: int):
+        """바이낸스 레버리지 설정"""
+        try:
+            result = await client.futures_change_leverage(symbol=symbol, leverage=leverage)
+            logger.info(f"✅ {symbol} 레버리지 설정: {leverage}x")
+            return True
+        except Exception as e:
+            logger.warning(f"⚠️ 레버리지 설정 실패 (이미 설정됨?): {e}")
+            return False
+
+    async def _set_binance_margin_mode(self, client, symbol: str, margin_mode: str):
+        """바이낸스 마진 모드 설정"""
+        try:
+            margin_type = "ISOLATED" if margin_mode == "ISOLATED" else "CROSSED"
+            result = await client.futures_change_margin_type(symbol=symbol, marginType=margin_type)
+            logger.info(f"✅ {symbol} 마진 모드 설정: {margin_type}")
+            return True
+        except Exception as e:
+            logger.warning(f"⚠️ 마진 모드 설정 실패 (이미 설정됨?): {e}")
+            return False
+    async def _place_binance_futures_order(self, client, signal: EnhancedTradingSignal, 
+                                     leverage_info: Dict, execution_price: float) -> Dict:
+        """실제 바이낸스 선물 주문 실행"""
+    try:
+        from binance.enums import *
+        
+        # 주문 방향 결정
+        side = SIDE_BUY if signal.action.lower() in ["buy", "long"] else SIDE_SELL
+        
+        # 수량 정규화 (바이낸스 규칙에 맞게)
+        quantity = round(leverage_info["quantity"], 6)
+        
+        # 시장가 주문 실행
+        order = await client.futures_create_order(
+            symbol=signal.symbol,
+            side=side,
+            type=ORDER_TYPE_MARKET,
+            quantity=quantity,
+            timeInForce=TIME_IN_FORCE_GTC
+        )
+        
+        # 주문 상세 정보 조회
+        order_info = await client.futures_get_order(symbol=signal.symbol, orderId=order['orderId'])
+        
+        return {
+            "success": True,
+            "order_id": order['orderId'],
+            "avg_price": float(order_info['avgPrice']) if order_info['avgPrice'] != '0' else execution_price,
+            "executed_qty": float(order_info['executedQty']),
+            "commission": abs(float(order_info.get('commission', 0))),
+            "status": order_info['status']
+        }
+        
+    except Exception as e:
+        logger.error(f"❌ 바이낸스 주문 실행 실패: {e}")
+        return {
+            "success": False,
+            "error": str(e)
+        }
+
+    async def _execute_simulation_order(self, signal: EnhancedTradingSignal, 
+                                  leverage_info: Dict, start_time: float) -> Dict:
+        """시뮬레이션 모드 주문 실행 (API 키 없을 때)"""
+        try:
+        # 기존 시뮬레이션 로직 (개선됨)
+        await asyncio.sleep(0.05)  # 실제 API 지연 시뮬레이션
+        
+        # 95% 성공률 (더 현실적)
+        success = np.random.random() < 0.95
+        execution_time = (time.time() - start_time) * 1000
+        
+        if success:
+            order_id = f"SIM_{int(time.time()*1000)}_{uuid.uuid4().hex[:6]}"
+            
+            # 약간의 슬리피지 추가
+            slippage = np.random.uniform(0.0001, 0.002)  # 0.01% - 0.2%
+            if signal.action.lower() in ["buy", "long"]:
+                execution_price = signal.price * (1 + slippage)
+            else:
+                execution_price = signal.price * (1 - slippage)
+            
+            logger.info(f"🎮 [시뮬레이션] 주문 실행 성공:")
+            logger.info(f"   주문 ID: {order_id}")
+            logger.info(f"   실행가: ${execution_price:,.2f}")
+            logger.info(f"   슬리피지: {slippage*100:.3f}%")
+            logger.info(f"   실행 시간: {execution_time:.1f}ms")
+            
+            return {
+                "success": True,
+                "order_id": order_id,
+                "execution_price": execution_price,
+                "executed_qty": leverage_info["quantity"],
+                "commission": execution_price * leverage_info["quantity"] * 0.0004,  # 0.04% 수수료
+                "slippage": slippage,
+                "execution_time_ms": execution_time,
+                "optimized": True,
+                "exchange": "simulation",
+                "timestamp": time.time()
+            }
+        else:
+            return {
+                "success": False,
+                "error": "시뮬레이션 주문 실패 (5% 확률)"
+            }
+            
+    except Exception as e:
+        return {
+            "success": False,
+            "error": f"시뮬레이션 오류: {e}"
+        }
+    
+    async def _validate_market_conditions(self, symbol: str) -> bool:
+    """실제 바이낸스 시장 조건 검증 (기존 함수와 통합)"""
+    try:
+        # 시뮬레이션 모드 처리
+        if getattr(config, 'SIMULATION_MODE', False):
+            await asyncio.sleep(0.01)  # API 호출 시뮬레이션
+            return np.random.random() < 0.95
+        
+        # 실제 바이낸스 API 호출
+        binance_client = await self._get_binance_client()
+        if not binance_client:
+            return False
+        
+        try:
+            # 이미 구현된 상세 검증 함수 재사용
+            result = await self._validate_binance_market_conditions(binance_client, symbol)
+            return result
+            
+        finally:
+            await binance_client.close_connection()
+            
+    except Exception as e:
+        logger.warning(f"⚠️ 시장 조건 검증 오류 ({symbol}): {e}")
+        return False
+    
+    async def _check_account_balance(self, required_margin: float) -> bool:
+        """실제 바이낸스 계정 잔고 확인 (기존 함수와 통합)"""
+        try:
+            # 시뮬레이션 모드 처리
+            if getattr(config, 'SIMULATION_MODE', False):
+                await asyncio.sleep(0.01)  # API 호출 시뮬레이션
+                available_balance = config.PORTFOLIO_VALUE * 0.8
+                return available_balance >= required_margin
+            
+            # 실제 바이낸스 API 호출
+            binance_client = await self._get_binance_client()
+            if not binance_client:
+                return False
+            
+            try:
+                # 이미 구현된 상세 잔고 확인 함수 재사용
+                result = await self._check_binance_account_balance(binance_client, required_margin)
+                return result
+                
+            finally:
+                await binance_client.close_connection()
+                
+        except Exception as e:
+            logger.warning(f"⚠️ 잔고 확인 오류 (필요금액: ${required_margin:,.2f}): {e}")
+            return False
+    
+    async def _get_optimal_execution_price(self, signal: EnhancedTradingSignal) -> float:
+        """최적 실행가 조회 (실시간 바이낸스 가격)"""
+        try:
+            # 시뮬레이션 모드 처리
+            if getattr(config, 'SIMULATION_MODE', False):
+                await asyncio.sleep(0.005)  # 빠른 가격 조회 시뮬레이션
+                price_movement = np.random.uniform(-0.001, 0.001)
+                return signal.price * (1 + price_movement)
+            
+            # 실제 바이낸스 최적 가격 조회 (이미 구현된 함수 재사용)
+            optimal_price = await self._get_current_price_optimized(signal.symbol)
+            
+            if optimal_price > 0:
+                logger.debug(f"📊 {signal.symbol} 최적 실행가: ${optimal_price:,.4f} (신호가: ${signal.price:,.4f})")
+                return optimal_price
+            else:
+                logger.warning(f"⚠️ {signal.symbol} 최적가 조회 실패, 신호가 사용")
+                return signal.price
+                
+        except Exception as e:
+            logger.warning(f"⚠️ 최적 실행가 조회 실패 ({signal.symbol}): {e}")
+            return signal.price
+    
+    def _calculate_optimal_slippage(self, signal: EnhancedTradingSignal, 
+                                  leverage_info: Dict) -> float:
+        """최적 슬리피지 계산"""
+        try:
+            # 기본 슬리피지
+            base_slippage = 0.0005  # 0.05%
+            
+            # Phoenix95 점수 기반 슬리피지 감소
+            if signal.phoenix95_score >= 80:
+                base_slippage *= 0.8  # 20% 감소
+            
+            # 포지션 크기 기반 조정
+            position_ratio = leverage_info["margin_required"] / config.PORTFOLIO_VALUE
+            size_adjustment = 1 + (position_ratio * 0.5)
+            
+            return base_slippage * size_adjustment
+            
+        except:
+            return 0.001  # 기본 0.1%
+    
+    # ═══════════════════════════════════════════════════════════════════════════
+    #                          📍 강화된 포지션 관리
+    # ═══════════════════════════════════════════════════════════════════════════
+    
+    async def _create_enhanced_position(self, execution_id: str, 
+                                       signal: EnhancedTradingSignal,
+                                       leverage_info: Dict, 
+                                       order_result: Dict) -> Position:
+        """Phoenix95 강화 포지션 생성"""
+        try:
+            position_id = f"POS_{int(time.time()*1000)}_{uuid.uuid4().hex[:6]}"
+            
+            position = Position(
+                position_id=position_id,
+                signal_id=signal.signal_id,
+                symbol=signal.symbol,
+                action=signal.action,
+                entry_price=order_result["execution_price"],
+                quantity=leverage_info["quantity"],
+                leverage=leverage_info["leverage"],
+                margin_required=leverage_info["margin_required"],
+                stop_loss_price=leverage_info["stop_loss_price"],
+                take_profit_price=leverage_info["take_profit_price"],
+                liquidation_price=leverage_info["liquidation_price"],
+                current_price=order_result["execution_price"],
+                # Phoenix95 강화 정보
+                phoenix95_score=signal.phoenix95_score,
+                service_chain=signal.service_chain
+            )
+            
+            # 청산 위험도 초기 계산
+            position.liquidation_risk = self._calculate_initial_liquidation_risk(position)
+            
+            # 활성 포지션에 추가
+            self.active_positions[position_id] = position
+            self.execution_stats["current_positions"] = len(self.active_positions)
+            
+            logger.info(f"📍 Phoenix95 강화 포지션 생성:")
+            logger.info(f"   포지션 ID: {position_id}")
+            logger.info(f"   Phoenix95 점수: {position.phoenix95_score:.1f}/95")
+            logger.info(f"   동적 레버리지: {position.leverage}x")
+            logger.info(f"   청산 위험도: {position.liquidation_risk:.1%}")
+            logger.info(f"   서비스 체인: {position.service_chain}")
+            
+            return position
+            
+        except Exception as e:
+            logger.error(f"❌ 강화 포지션 생성 실패: {e}")
+            raise
+    
+    def _calculate_initial_liquidation_risk(self, position: Position) -> float:
+        """초기 청산 위험도 계산"""
+        try:
+            price_distance = abs(position.current_price - position.liquidation_price)
+            distance_ratio = price_distance / position.current_price
+            
+            # 거리가 가까울수록 위험도 높음
+            liquidation_risk = max(0.0, 1.0 - (distance_ratio * 5))
+            return min(1.0, liquidation_risk)
+            
+        except:
+            return 0.5  # 기본 중간 위험도
+    
+    # ═══════════════════════════════════════════════════════════════════════════
+    #                          👀 실시간 모니터링 (Notify Service 연동)
+    # ═══════════════════════════════════════════════════════════════════════════
+    
+    async def _monitor_position_with_notifications(self, position: Position):
+        """Notify Service 연동 실시간 포지션 모니터링"""
+        logger.info(f"👀 강화 포지션 모니터링 시작: {position.position_id}")
+        
+        try:
+            start_time = time.time()
+            last_risk_alert = 0
+            
+            while position.status == "ACTIVE":
+                # 현재가 조회
+                current_price = await self._get_current_price_optimized(position.symbol)
+                position.current_price = current_price
+                position.updated_at = time.time()
+                
+                # P&L 계산 및 업데이트
+                pnl_info = self._calculate_pnl(position, current_price)
+                position.unrealized_pnl = pnl_info["unrealized_pnl"]
+                position.pnl_percentage = pnl_info["pnl_percentage"]
+                position.roe = pnl_info["roe"]
+                
+                # 청산 위험도 업데이트
+                position.liquidation_risk = self._calculate_liquidation_risk(position)
+                
+                # 리스크 알림 (5분마다 최대)
+                if (time.time() - last_risk_alert > 300 and 
+                    position.liquidation_risk > 0.7):
+                    await self._send_risk_alert_via_notify(position)
+                    last_risk_alert = time.time()
+                
+                # 청산 조건 체크
+                close_reason = self._check_close_conditions_enhanced(position, current_price)
+                if close_reason:
+                    await self._close_position_with_notification(position, current_price, close_reason)
+                    break
+                
+                # 시간 제한 체크
+                if time.time() - start_time > config.POSITION_TIMEOUT:
+                    await self._close_position_with_notification(position, current_price, "24시간 시간 만료")
+                    break
+                
+                # 적응적 모니터링 간격
+                if position.liquidation_risk > 0.8:
+                    monitor_interval = 1  # 위험 시 1초마다
+                elif position.liquidation_risk > 0.5:
+                    monitor_interval = 2  # 주의 시 2초마다
+                else:
+                    monitor_interval = config.MONITOR_INTERVAL  # 안전 시 기본 간격
+                
+                await asyncio.sleep(monitor_interval)
+                
+        except Exception as e:
+            logger.error(f"❌ 강화 모니터링 오류 ({position.position_id}): {e}")
+            await self._notify_monitoring_error(position, str(e))
+            
+            # 오류 시 안전 청산
+            if position.position_id in self.active_positions:
+                await self._close_position_with_notification(
+                    position, position.current_price, "모니터링 시스템 오류"
+                )
+    
+    async def _get_current_price_optimized(self, symbol: str) -> float:
+    """실시간 바이낸스 가격 조회 (캐싱 최적화)"""
+    try:
+        # 가격 캐시 초기화 (클래스 속성으로 관리)
+        if not hasattr(self, '_price_cache'):
+            self._price_cache = {}
+            self._cache_timestamps = {}
+        
+        # 캐시 유효성 검사 (5초 캐시)
+        cache_duration = 5  # 초
+        current_time = time.time()
+        
+        if (symbol in self._price_cache and 
+            symbol in self._cache_timestamps and
+            current_time - self._cache_timestamps[symbol] < cache_duration):
+            
+            cached_price = self._price_cache[symbol]
+            logger.debug(f"📊 {symbol} 캐시된 가격 사용: ${cached_price:,.2f}")
+            return cached_price
+        
+        # 시뮬레이션 모드 처리
+        if getattr(config, 'SIMULATION_MODE', False):
+            return await self._get_simulation_price(symbol)
+        
+        # 실제 바이낸스 API 가격 조회
+        binance_client = await self._get_binance_client()
+        if not binance_client:
+            logger.warning(f"⚠️ 바이낸스 클라이언트 없음, 시뮬레이션 모드로 전환")
+            return await self._get_simulation_price(symbol)
+        
+        try:
+            # 병렬로 여러 가격 소스 조회 (성능 최적화)
+            tasks = [
+                self._get_ticker_price(binance_client, symbol),
+                self._get_orderbook_mid_price(binance_client, symbol),
+                self._get_recent_trades_price(binance_client, symbol)
+            ]
+            
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            ticker_price, orderbook_price, trades_price = results
+            
+            # 최적 가격 계산 (가중 평균)
+            valid_prices = []
+            
+            if not isinstance(ticker_price, Exception) and ticker_price > 0:
+                valid_prices.append(('ticker', ticker_price, 0.4))
+            
+            if not isinstance(orderbook_price, Exception) and orderbook_price > 0:
+                valid_prices.append(('orderbook', orderbook_price, 0.4))
+                
+            if not isinstance(trades_price, Exception) and trades_price > 0:
+                valid_prices.append(('trades', trades_price, 0.2))
+            
+            if not valid_prices:
+                logger.error(f"❌ {symbol} 모든 가격 소스 실패")
+                return await self._get_simulation_price(symbol)
+            
+            # 가중 평균 계산
+            weighted_sum = sum(price * weight for _, price, weight in valid_prices)
+            total_weight = sum(weight for _, _, weight in valid_prices)
+            optimized_price = weighted_sum / total_weight
+            
+            # 캐시 업데이트
+            self._price_cache[symbol] = optimized_price
+            self._cache_timestamps[symbol] = current_time
+            
+            # 가격 소스 정보 로깅
+            sources_info = ", ".join([f"{source}:${price:,.2f}" for source, price, _ in valid_prices])
+            logger.info(f"📊 {symbol} 최적화된 가격: ${optimized_price:,.4f} ({sources_info})")
+            
+            return optimized_price
+            
+        finally:
+            await binance_client.close_connection()
+            
+    except Exception as e:
+        logger.error(f"❌ {symbol} 가격 조회 중 오류: {e}")
+        # 캐시된 가격이 있다면 사용 (최대 30초까지)
+        if (hasattr(self, '_price_cache') and symbol in self._price_cache and 
+            hasattr(self, '_cache_timestamps') and symbol in self._cache_timestamps):
+            
+            cache_age = time.time() - self._cache_timestamps[symbol]
+            if cache_age < 30:  # 30초 이내 캐시
+                logger.warning(f"⚠️ {symbol} 캐시된 가격 사용 (캐시 나이: {cache_age:.1f}초)")
+                return self._price_cache[symbol]
+        
+        # 최후의 수단: 시뮬레이션 가격
+        return await self._get_simulation_price(symbol)
+
+    async def _get_ticker_price(self, client, symbol: str) -> float:
+    """바이낸스 티커 가격 조회"""
+    try:
+        ticker = await client.futures_symbol_ticker(symbol=symbol)
+        return float(ticker['price'])
+    except Exception as e:
+        logger.debug(f"티커 가격 조회 실패 ({symbol}): {e}")
+        raise e
+
+    async def _get_orderbook_mid_price(self, client, symbol: str) -> float:
+    """주문서 중간 가격 조회 (더 정확)"""
+    try:
+        orderbook = await client.futures_order_book(symbol=symbol, limit=5)
+        
+        best_bid = float(orderbook['bids'][0][0])
+        best_ask = float(orderbook['asks'][0][0])
+        
+        # 스프레드 검증
+        spread_pct = (best_ask - best_bid) / best_bid * 100
+        if spread_pct > 1.0:  # 스프레드가 1% 초과시 경고
+            logger.warning(f"⚠️ {symbol} 높은 스프레드: {spread_pct:.2f}%")
+        
+        return (best_bid + best_ask) / 2
+        
+    except Exception as e:
+        logger.debug(f"주문서 가격 조회 실패 ({symbol}): {e}")
+        raise e
+
+    async def _get_recent_trades_price(self, client, symbol: str) -> float:
+    """최근 거래 가격 조회"""
+    try:
+        trades = await client.futures_recent_trades(symbol=symbol, limit=10)
+        
+        if not trades:
+            raise Exception("거래 데이터 없음")
+        
+        # 거래량 가중 평균 가격 (VWAP)
+        total_volume = 0
+        weighted_price_sum = 0
+        
+        for trade in trades:
+            price = float(trade['price'])
+            qty = float(trade['qty'])
+            
+            weighted_price_sum += price * qty
+            total_volume += qty
+        
+        if total_volume == 0:
+            raise Exception("거래량 0")
+        
+        vwap = weighted_price_sum / total_volume
+        return vwap
+        
+    except Exception as e:
+        logger.debug(f"최근 거래 가격 조회 실패 ({symbol}): {e}")
+        raise e
+
+    async def _get_simulation_price(self, symbol: str) -> float:
+    """시뮬레이션 가격 조회 (개선된 버전)"""
+    try:
+        # 더 현실적인 기본 가격 (2024년 기준)
+        realistic_base_prices = {
+            "BTCUSDT": 42000, "ETHUSDT": 2500, "BNBUSDT": 310,
+            "ADAUSDT": 0.38, "DOGEUSDT": 0.075, "XRPUSDT": 0.52,
+            "SOLUSDT": 95, "AVAXUSDT": 32, "DOTUSDT": 5.8,
+            "LINKUSDT": 14.5, "MATICUSDT": 0.85, "LTCUSDT": 95,
+            "ATOMUSDT": 9.2, "NEARUSDT": 2.8, "FTMUSDT": 0.35
+        }
+        
+        base_price = realistic_base_prices.get(symbol, 100)
+        
+        # 시뮬레이션 가격 캐시 (연속성을 위해)
+        if not hasattr(self, '_sim_price_cache'):
+            self._sim_price_cache = {}
+        
+        # 이전 가격 기반 변동 (더 현실적)
+        if symbol in self._sim_price_cache:
+            prev_price = self._sim_price_cache[symbol]
+            # 작은 변동 (-0.5% ~ +0.5%)
+            change = np.random.uniform(-0.005, 0.005)
+            new_price = prev_price * (1 + change)
+        else:
+            # 초기 가격 (기본값 ±5% 범위)
+            change = np.random.uniform(-0.05, 0.05)
+            new_price = base_price * (1 + change)
+        
+        # 캐시 업데이트
+        self._sim_price_cache[symbol] = new_price
+        
+        logger.debug(f"🎮 [시뮬레이션] {symbol} 가격: ${new_price:,.4f}")
+        return new_price
+        
+    except Exception as e:
+        logger.warning(f"⚠️ 시뮬레이션 가격 생성 실패 ({symbol}): {e}")
+        return 100.0  # 기본 fallback
+
+    async def get_multiple_prices_optimized(self, symbols: List[str]) -> Dict[str, float]:
+    """여러 심볼 가격 동시 조회 (성능 최적화)"""
+    try:
+        if not symbols:
+            return {}
+        
+        # 병렬로 모든 심볼 가격 조회
+        tasks = [self._get_current_price_optimized(symbol) for symbol in symbols]
+        prices = await asyncio.gather(*tasks, return_exceptions=True)
+        
+        result = {}
+        for symbol, price in zip(symbols, prices):
+            if isinstance(price, Exception):
+                logger.warning(f"⚠️ {symbol} 가격 조회 실패: {price}")
+                result[symbol] = 0.0
+            else:
+                result[symbol] = price
+        
+        return result
+        
+    except Exception as e:
+        logger.error(f"❌ 다중 가격 조회 실패: {e}")
+        return {symbol: 0.0 for symbol in symbols}
+
+    def clear_price_cache(self):
+    """가격 캐시 초기화 (필요시)"""
+        if hasattr(self, '_price_cache'):
+            self._price_cache.clear()
+        if hasattr(self, '_cache_timestamps'):
+            self._cache_timestamps.clear()
+        if hasattr(self, '_sim_price_cache'):
+            self._sim_price_cache.clear()
+    
+    logger.info("🗑️ 가격 캐시 초기화 완료")
+    
+    def _calculate_liquidation_risk(self, position: Position) -> float:
+        """동적 청산 위험도 계산"""
+        try:
+            price_distance = abs(position.current_price - position.liquidation_price)
+            distance_ratio = price_distance / position.current_price
+            
+            # 청산가와의 거리 기반 위험도
+            base_risk = max(0.0, 1.0 - (distance_ratio * 4))
+            
+            # 변동성 조정 (Phoenix95 점수 고려)
+            volatility_adjustment = 1.0
+            if position.phoenix95_score > 0:
+                # 높은 점수일수록 안정적
+                volatility_adjustment = 0.8 + (position.phoenix95_score / 95) * 0.4
+            
+            final_risk = base_risk * volatility_adjustment
+            return max(0.0, min(1.0, final_risk))
+            
+        except:
+            return 0.5
+    
+    def _check_close_conditions_enhanced(self, position: Position, current_price: float) -> Optional[str]:
+        """강화된 청산 조건 체크"""
+        try:
+            # 기본 손절/익절 조건
+            basic_close = self._check_basic_close_conditions(position, current_price)
+            if basic_close:
+                return basic_close
+            
+            # Phoenix95 기반 동적 조건
+            if position.phoenix95_score >= 85:
+                # 고득점 포지션은 더 관대한 조건
+                stop_buffer = 1.05
+                profit_buffer = 0.95
+            else:
+                stop_buffer = 1.02
+                profit_buffer = 0.98
+            
+            # 동적 손절/익절
+            if position.action.lower() in ["buy", "long"]:
+                if current_price <= position.stop_loss_price * stop_buffer:
+                    return f"동적 손절 (Phoenix95: {position.phoenix95_score:.1f})"
+                if current_price >= position.take_profit_price * profit_buffer:
+                    return f"동적 익절 (Phoenix95: {position.phoenix95_score:.1f})"
+            else:
+                if current_price >= position.stop_loss_price * stop_buffer:
+                    return f"동적 손절 (Phoenix95: {position.phoenix95_score:.1f})"
+                if current_price <= position.take_profit_price * profit_buffer:
+                    return f"동적 익절 (Phoenix95: {position.phoenix95_score:.1f})"
+            
+            # 급격한 청산 위험 시
+            if position.liquidation_risk > 0.95:
+                return "긴급 청산 (청산 위험 95% 초과)"
+            
+            return None
+            
+        except Exception as e:
+            logger.error(f"❌ 강화 청산 조건 체크 실패: {e}")
+            return "시스템 보호 청산"
+    
+    def _check_basic_close_conditions(self, position: Position, current_price: float) -> Optional[str]:
+        """기본 청산 조건 체크"""
+        try:
+            if position.action.lower() in ["buy", "long"]:
+                if current_price <= position.stop_loss_price:
+                    return "손절 실행"
+                if current_price >= position.take_profit_price:
+                    return "익절 실행"
+            else:
+                if current_price >= position.stop_loss_price:
+                    return "손절 실행"
+                if current_price <= position.take_profit_price:
+                    return "익절 실행"
+            
+            # 청산 임박 조건
+            liquidation_threshold = 0.03
+            if position.action.lower() in ["buy", "long"]:
+                if current_price <= position.liquidation_price * (1 + liquidation_threshold):
+                    return "강제 청산 방지 (롱)"
+            else:
+                if current_price >= position.liquidation_price * (1 - liquidation_threshold):
+                    return "강제 청산 방지 (숏)"
+            
+            return None
+            
+        except:
+            return None
+    
+    # ═══════════════════════════════════════════════════════════════════════════
+    #                          📱 Notify Service 연동 알림 시스템
+    # ═══════════════════════════════════════════════════════════════════════════
+    
+    async def _notify_execution_result(self, signal: EnhancedTradingSignal, 
+                                     result: ExecutionResult) -> bool:
+        """Notify Service를 통한 거래 실행 결과 알림"""
+        try:
+            notify_data = {
+                "type": "trade_execution_result",
+                "data": {
+                    "execution_id": result.execution_id,
+                    "signal": asdict(signal),
+                    "execution_result": asdict(result),
+                    "service_chain": signal.service_chain,
+                    "phoenix95_score": signal.phoenix95_score,
+                    "execution_service": "completed",
+                    "performance_metrics": {
+                        "execution_time_ms": result.execution_time_ms,
+                        "kelly_size": result.position.margin_required if result.position else 0,
+                        "leverage_used": result.position.leverage if result.position else 0
+                    }
+                },
+                "service": "execute_service",
+                "priority": "high" if result.status == "SUCCESS" else "medium",
+                "timestamp": time.time()
+            }
+            
+            success = await self._call_notify_service("/api/notification/execution", notify_data)
+            
+            if success:
+                logger.info("📱 Notify Service 거래 실행 알림 전송 성공")
+                self.execution_stats["notify_success_rate"] = min(1.0, 
+                    self.execution_stats.get("notify_success_rate", 0) + 0.01)
+            else:
+                logger.warning("📱 Notify Service 거래 실행 알림 전송 실패")
+                # 백업으로 직접 텔레그램 전송
+                await self._send_telegram_backup_notification(signal, result)
+            
+            return success
+            
+        except Exception as e:
+            logger.error(f"❌ 거래 실행 알림 오류: {e}")
+            await self._send_telegram_backup_notification(signal, result)
+            return False
+    
+    async def _send_risk_alert_via_notify(self, position: Position):
+        """Notify Service를 통한 리스크 경고"""
+        try:
+            alert_level = self._calculate_alert_level(position)
+            
+            notify_data = {
+                "type": "position_risk_alert",
+                "data": {
+                    "position_id": position.position_id,
+                    "position": asdict(position),
+                    "alert_level": alert_level,
+                    "liquidation_risk": position.liquidation_risk,
+                    "liquidation_distance": abs(position.current_price - position.liquidation_price) / position.current_price,
+                    "unrealized_pnl": position.unrealized_pnl,
+                    "roe": position.roe,
+                    "phoenix95_score": position.phoenix95_score,
+                    "service": "execute_service"
+                },
+                "service": "execute_service",
+                "priority": "critical" if position.liquidation_risk > 0.9 else "high",
+                "timestamp": time.time()
+            }
+            
+            await self._call_notify_service("/api/notification/risk", notify_data)
+            self.risk_metrics["liquidation_warnings"] += 1
+            
+            logger.info(f"⚠️ 리스크 경고 전송: {position.position_id} (위험도: {position.liquidation_risk:.1%})")
+            
+        except Exception as e:
+            logger.error(f"❌ 리스크 알림 전송 실패: {e}")
+    
+    async def _close_position_with_notification(self, position: Position, 
+                                              close_price: float, reason: str):
+        """Notify Service 연동 포지션 청산"""
+        try:
+            logger.info(f"🔥 Phoenix95 포지션 청산 시작: {position.position_id}")
+            logger.info(f"   청산 사유: {reason}")
+            logger.info(f"   Phoenix95 점수: {position.phoenix95_score:.1f}/95")
+            
+            # 기본 청산 처리
+            await self._execute_basic_close_position(position, close_price, reason)
+            
+            # Notify Service 청산 알림
+            notify_data = {
+                "type": "position_closed",
+                "data": {
+                    "position_id": position.position_id,
+                    "position": asdict(position),
+                    "close_reason": reason,
+                    "close_price": close_price,
+                    "final_pnl": position.realized_pnl,
+                    "roe": position.roe,
+                    "phoenix95_score": position.phoenix95_score,
+                    "service_chain": position.service_chain,
+                    "performance_summary": {
+                        "position_duration": position.closed_at - position.created_at,
+                        "max_risk_reached": position.liquidation_risk,
+                        "leverage_used": position.leverage
+                    },
+                    "service": "execute_service"
+                },
+                "service": "execute_service",
+                "priority": "high",
+                "timestamp": time.time()
+            }
+            
+            await self._call_notify_service("/api/notification/position", notify_data)
+            
+            logger.info(f"✅ Phoenix95 포지션 청산 완료 + 알림 전송")
+            
+        except Exception as e:
+            logger.error(f"❌ 포지션 청산 알림 처리 실패: {e}")
+    
+    async def _execute_basic_close_position(self, position: Position, close_price: float, reason: str):
+        """기본 포지션 청산 처리"""
+        # 최종 P&L 계산
+        final_pnl = self._calculate_pnl(position, close_price)
+        position.realized_pnl = final_pnl["unrealized_pnl"]
+        position.pnl_percentage = final_pnl["pnl_percentage"]
+        position.roe = final_pnl["roe"]
+        
+        # 포지션 상태 업데이트
+        position.status = "CLOSED"
+        position.current_price = close_price
+        position.closed_at = time.time()
+        
+        # 통계 업데이트
+        self.daily_pnl += position.realized_pnl
+        self.total_trades += 1
+        if position.realized_pnl > 0:
+            self.successful_trades += 1
+        
+        # 활성 포지션에서 제거
+        if position.position_id in self.active_positions:
+            del self.active_positions[position.position_id]
+        
+        # 히스토리에 추가
+        self.position_history.append(position)
+        
+        # 실행 통계 업데이트
+        self.execution_stats["current_positions"] = len(self.active_positions)
+        self.execution_stats["daily_pnl"] = self.daily_pnl
+        self.execution_stats["win_rate"] = (
+            self.successful_trades / self.total_trades * 100 
+            if self.total_trades > 0 else 0
+        )
+    
+    async def _notify_execution_error(self, request_data: dict, error: str):
+        """거래 실행 오류 알림"""
+        try:
+            notify_data = {
+                "type": "trade_execution_error",
+                "data": {
+                    "request_data": request_data,
+                    "error": error,
+                    "service": "execute_service",
+                    "timestamp": time.time(),
+                    "system_info": {
+                        "active_positions": len(self.active_positions),
+                        "daily_pnl": self.daily_pnl,
+                        "execution_stats": self.execution_stats
+                    }
+                },
+                "service": "execute_service",
+                "priority": "high",
+                "timestamp": time.time()
+            }
+            
+            await self._call_notify_service("/api/notification/system", notify_data)
+            
+        except Exception as e:
+            logger.error(f"❌ 실행 오류 알림 실패: {e}")
+    
+    async def _notify_monitoring_error(self, position: Position, error: str):
+        """모니터링 오류 알림"""
+        try:
+            notify_data = {
+                "type": "position_monitoring_error",
+                "data": {
+                    "position_id": position.position_id,
+                    "position": asdict(position),
+                    "error": error,
+                    "service": "execute_service"
+                },
+                "service": "execute_service",
+                "priority": "medium",
+                "timestamp": time.time()
+            }
+            
+            await self._call_notify_service("/api/notification/system", notify_data)
+            
+        except Exception as e:
+            logger.error(f"❌ 모니터링 오류 알림 실패: {e}")
+    
+    def _calculate_alert_level(self, position: Position) -> str:
+        """경고 수준 계산"""
+        if position.liquidation_risk > 0.9:
+            return "CRITICAL"
+        elif position.liquidation_risk > 0.7:
+            return "HIGH"
+        elif position.liquidation_risk > 0.5:
+            return "MEDIUM"
+        else:
+            return "LOW"
+    
+    # ═══════════════════════════════════════════════════════════════════════════
+    #                          🔗 서비스 간 통신 시스템
+    # ═══════════════════════════════════════════════════════════════════════════
+    
+    async def _call_notify_service(self, endpoint: str, data: dict) -> bool:
+        """Notify Service 호출 (재시도 로직 포함)"""
+        return await self._call_service_with_retry(
+            f"{config.NOTIFY_SERVICE_URL}{endpoint}", data
+        )
+    
+    async def _call_service_with_retry(self, url: str, data: dict, 
+                                     max_retries: int = None) -> bool:
+        """서비스 호출 재시도 로직"""
+        if max_retries is None:
+            max_retries = config.MAX_RETRIES
+        
+        for attempt in range(max_retries):
+            try:
+                async with aiohttp.ClientSession() as session:
+                    timeout = aiohttp.ClientTimeout(total=config.SERVICE_TIMEOUT)
+                    
+                    async with session.post(url, json=data, timeout=timeout) as response:
+                        if response.status == 200:
+                            return True
+                        elif response.status == 503:  # Service Unavailable
+                            if attempt < max_retries - 1:
+                                await asyncio.sleep(config.RETRY_DELAY ** attempt)
+                                continue
+                        else:
+                            logger.warning(f"⚠️ 서비스 호출 실패 ({url}): HTTP {response.status}")
+                            return False
+                            
+            except asyncio.TimeoutError:
+                logger.warning(f"⚠️ 서비스 호출 타임아웃 ({url})")
+                if attempt < max_retries - 1:
+                    await asyncio.sleep(1)
+                    continue
+            except Exception as e:
+                logger.warning(f"⚠️ 서비스 호출 예외 ({url}): {e}")
+                if attempt < max_retries - 1:
+                    await asyncio.sleep(1)
+                    continue
+        
+        logger.error(f"❌ 서비스 호출 최종 실패 ({url})")
+        return False
+    
+    # ═══════════════════════════════════════════════════════════════════════════
+    #                          🔄 백업 시스템
+    # ═══════════════════════════════════════════════════════════════════════════
+    
+    async def _send_telegram_backup_notification(self, signal: EnhancedTradingSignal, 
+                                                result: ExecutionResult):
+        """백업 텔레그램 알림"""
+        try:
+            if result.status == "SUCCESS" and result.position:
+                pos = result.position
+                message = (
+                    f"🚀 <b>[백업] 거래 실행 완료</b>\n\n"
+                    f"🪙 심볼: <code>{pos.symbol}</code>\n"
+                    f"📊 액션: <b>{pos.action.upper()}</b>\n"
+                    f"💰 진입가: <code>${pos.entry_price:,.2f}</code>\n"
+                    f"⚡ 레버리지: <b>{pos.leverage}x</b>\n"
+                    f"🔥 Phoenix95: <b>{signal.phoenix95_score:.1f}/95</b>\n"
+                    f"💸 마진: <code>${pos.margin_required:,.2f}</code>\n"
+                    f"⏱️ 실행시간: <code>{result.execution_time_ms:.1f}ms</code>\n"
+                    f"📈 익절가: <code>${pos.take_profit_price:,.2f}</code>\n"
+                    f"📉 손절가: <code>${pos.stop_loss_price:,.2f}</code>\n\n"
+                    f"⚠️ Notify Service 연결 실패로 백업 전송"
+                )
+            else:
+                message = (
+                    f"❌ <b>[백업] 거래 실행 실패</b>\n\n"
+                    f"🪙 심볼: <code>{signal.symbol}</code>\n"
+                    f"📊 액션: <b>{signal.action.upper()}</b>\n"
+                    f"💰 가격: <code>${signal.price:,.2f}</code>\n"
+                    f"🔥 Phoenix95: <b>{signal.phoenix95_score:.1f}/95</b>\n"
+                    f"❌ 실패 사유: <i>{result.message}</i>\n\n"
+                    f"⚠️ Notify Service 연결 실패로 백업 전송"
+                )
+            
+            await self._send_telegram_direct(message)
+            
+        except Exception as e:
+            logger.error(f"❌ 백업 텔레그램 전송 실패: {e}")
+    
+    async def _send_telegram_direct(self, message: str):
+        """직접 텔레그램 전송"""
+        try:
+            url = f"https://api.telegram.org/bot{config.TELEGRAM_TOKEN}/sendMessage"
+            data = {
+                "chat_id": config.TELEGRAM_CHAT_ID,
+                "text": message,
+                "parse_mode": "HTML"
+            }
+            
+            async with aiohttp.ClientSession() as session:
+                async with session.post(url, json=data, timeout=10) as response:
+                    if response.status == 200:
+                        logger.info("📱 백업 텔레그램 전송 성공")
+                    else:
+                        logger.warning(f"📱 백업 텔레그램 전송 실패: {response.status}")
+                        
+        except Exception as e:
+            logger.warning(f"📱 백업 텔레그램 오류: {e}")
+    
+    # ═══════════════════════════════════════════════════════════════════════════
+    #                          📊 기존 호환성 함수들
+    # ═══════════════════════════════════════════════════════════════════════════
+    
+    async def _basic_validation(self, signal) -> Dict:
+        """기본 검증 (기존 호환성)"""
+        try:
+            if signal.symbol not in config.ALLOWED_SYMBOLS:
+                return {"valid": False, "reason": f"허용되지 않은 심볼: {signal.symbol}"}
+            
+            if signal.confidence < config.MIN_CONFIDENCE:
+                return {"valid": False, "reason": f"신뢰도 부족: {signal.confidence:.1%}"}
+            
+            if signal.action.lower() not in ["buy", "sell", "long", "short"]:
+                return {"valid": False, "reason": f"잘못된 액션: {signal.action}"}
+            
+            if signal.price <= 0:
+                return {"valid": False, "reason": f"잘못된 가격: {signal.price}"}
+            
+            return {"valid": True, "reason": "기본 검증 통과"}
+            
+        except Exception as e:
+            return {"valid": False, "reason": f"검증 중 오류: {e}"}
+    
+    async def _comprehensive_risk_check(self, signal) -> Dict:
+        """종합 리스크 검증 (기존 호환성)"""
+        try:
+            if len(self.active_positions) >= config.MAX_POSITIONS:
+                return {
+                    "approved": False, 
+                    "level": 1,
+                    "reason": f"최대 포지션 수 초과: {len(self.active_positions)}/{config.MAX_POSITIONS}"
+                }
+            
+            if abs(self.daily_pnl) >= config.MAX_DAILY_LOSS * config.PORTFOLIO_VALUE:
+                return {
+                    "approved": False,
+                    "level": 2, 
+                    "reason": f"일일 손실 한도 초과: ${self.daily_pnl:,.2f}"
+                }
+            
+            symbol_positions = [p for p in self.active_positions.values() 
+                              if p.symbol == signal.symbol]
+            if len(symbol_positions) >= 2:
+                return {
+                    "approved": False,
+                    "level": 3,
+                    "reason": f"{signal.symbol} 포지션 중복: {len(symbol_positions)}개"
+                }
+            
+            return {
+                "approved": True,
+                "level": 0,
+                "reason": "종합 리스크 검증 통과"
+            }
+            
+        except Exception as e:
+            return {
+                "approved": False, 
+                "level": -1,
+                "reason": f"리스크 검증 중 오류: {e}"
+            }
+    
+    def _calculate_liquidation_price(self, entry_price: float, action: str, 
+                                   leverage: int) -> float:
+        """청산가 계산"""
+        try:
+            maintenance_margin = 0.004
+            
+            if action in ["buy", "long"]:
+                liquidation_price = entry_price * (
+                    1 - (1/leverage - maintenance_margin - config.LIQUIDATION_BUFFER)
+                )
+            else:
+                liquidation_price = entry_price * (
+                    1 + (1/leverage - maintenance_margin - config.LIQUIDATION_BUFFER)
+                )
+            
+            return max(0, liquidation_price)
+            
+        except Exception as e:
+            logger.error(f"❌ 청산가 계산 실패: {e}")
+            return 0.0
+    
+    def _calculate_pnl(self, position: Position, current_price: float) -> Dict:
+        """P&L 계산"""
+        try:
+            if position.action.lower() in ["buy", "long"]:
+                price_diff = current_price - position.entry_price
+            else:
+                price_diff = position.entry_price - current_price
+            
+            unrealized_pnl = price_diff * position.quantity
+            pnl_percentage = unrealized_pnl / position.margin_required * 100
+            roe = (price_diff / position.entry_price) * position.leverage * 100
+            
+            return {
+                "unrealized_pnl": unrealized_pnl,
+                "pnl_percentage": pnl_percentage,
+                "roe": roe
+            }
+            
+        except Exception as e:
+            logger.error(f"❌ P&L 계산 실패: {e}")
+            return {"unrealized_pnl": 0.0, "pnl_percentage": 0.0, "roe": 0.0}
+    
+    def _create_failed_result(self, execution_id: str, reason: str, 
+                            start_time: float) -> ExecutionResult:
+        """실패 결과 생성"""
+        execution_time = (time.time() - start_time) * 1000
+        self._update_execution_stats(False, execution_time)
+        
+        return ExecutionResult(
+            execution_id=execution_id,
+            status="FAILED",
+            message=reason,
+            execution_time_ms=execution_time
+        )
+    
+    def _update_execution_stats(self, success: bool, execution_time: float):
+        """실행 통계 업데이트"""
+        self.execution_stats["total_executions"] += 1
+        
+        if success:
+            self.execution_stats["successful_executions"] += 1
+        else:
+            self.execution_stats["failed_executions"] += 1
+        
+        total = self.execution_stats["total_executions"]
+        current_avg = self.execution_stats["avg_execution_time"]
+        self.execution_stats["avg_execution_time"] = (
+            (current_avg * (total - 1) + execution_time) / total
+        )
+    
+    # ═══════════════════════════════════════════════════════════════════════════
+    #                          🔍 서비스 상태 및 헬스체크 강화
+    # ═══════════════════════════════════════════════════════════════════════════
+    
+    async def update_service_connections(self):
+        """서비스 연결 상태 업데이트"""
+        services = {
+            "risk_service": config.RISK_SERVICE_URL,
+            "notify_service": config.NOTIFY_SERVICE_URL,
+            "brain_service": config.BRAIN_SERVICE_URL
+        }
+        
+        for service_name, service_url in services.items():
+            try:
+                async with aiohttp.ClientSession() as session:
+                    async with session.get(f"{service_url}/health", timeout=5) as response:
+                        if response.status == 200:
+                            self.service_connections[service_name] = "connected"
+                        else:
+                            self.service_connections[service_name] = "unreachable"
+            except:
+                self.service_connections[service_name] = "unreachable"
+        
+        return self.service_connections
+    
+    def get_enhanced_system_status(self) -> Dict:
+        """강화된 시스템 상태 조회"""
+        return {
+            "service": "Phoenix95-Execute-V4-Enhanced",
+            "status": "ACTIVE",
+            "port": 8102,
+            "version": "4.0.0-integrated",
+            "active_positions": len(self.active_positions),
+            "daily_pnl": self.daily_pnl,
+            "execution_stats": self.execution_stats,
+            "risk_metrics": self.risk_metrics,
+            "service_connections": self.service_connections,
+            "config": {
+                "leverage": config.LEVERAGE,
+                "margin_mode": config.MARGIN_MODE,
+                "stop_loss": f"{config.STOP_LOSS_PERCENT*100:.0f}%",
+                "take_profit": f"{config.TAKE_PROFIT_PERCENT*100:.0f}%",
+                "max_positions": config.MAX_POSITIONS,
+                "kelly_max_fraction": f"{config.KELLY_MAX_FRACTION*100:.1f}%",
+                "portfolio_value": f"${config.PORTFOLIO_VALUE:,}"
+            },
+            "integrations": {
+                "risk_service_endpoint": f"{config.RISK_SERVICE_URL}/execute",
+                "notify_service_endpoints": [
+                    f"{config.NOTIFY_SERVICE_URL}/api/notification/execution",
+                    f"{config.NOTIFY_SERVICE_URL}/api/notification/position",
+                    f"{config.NOTIFY_SERVICE_URL}/api/notification/risk"
+                ],
+                "backup_notification": "telegram_direct"
+            },
+            "performance": {
+                "uvloop_enabled": True,
+                "async_optimization": True,
+                "parallel_validation": True,
+                "adaptive_monitoring": True
+            }
+        }
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#                              🌐 FastAPI 웹 서비스 (통합 버전)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+# FastAPI 앱 생성
+app = FastAPI(
+    title="Phoenix 95 V4 Execute Service - Integrated",
+    description="헤지펀드급 20x 레버리지 거래 실행 시스템 (Risk/Notify Service 완전 연동)",
+    version="4.0.0-integrated",
+    docs_url="/docs",
+    redoc_url="/redoc"
+)
+
+# CORS 미들웨어
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# 거래 실행 엔진 인스턴스
+execute_engine = Phoenix95ExecuteEngine()
+
+# 요청 모델
+class RiskServiceExecuteRequest(BaseModel):
+    """Risk Service 표준 실행 요청"""
+    signal_data: Dict
+    phoenix_analysis: Dict
+    service_chain: str
+    timestamp: float = Field(default_factory=time.time)
+
+class LegacyExecuteRequest(BaseModel):
+    """기존 호환성 실행 요청"""
+    signal_id: str
+    symbol: str
+    action: str
+    price: float
+    confidence: float
+    phoenix95_score: Optional[float] = 0.0
+    kelly_ratio: Optional[float] = 0.01
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#                              🛣️ 통합 API 라우트
+# ═══════════════════════════════════════════════════════════════════════════════
+
+@app.get("/")
+async def enhanced_dashboard():
+    """Phoenix95 강화 대시보드"""
+    
+    # 서비스 연결 상태 업데이트
+    await execute_engine.update_service_connections()
+    
+    # 활성 포지션 테이블
+    positions_html = ""
+    if execute_engine.active_positions:
+        positions_rows = []
+        for pos in execute_engine.active_positions.values():
+            pnl_class = "profit" if pos.unrealized_pnl >= 0 else "loss"
+            roe_class = "profit" if pos.roe >= 0 else "loss"
+            risk_class = "critical" if pos.liquidation_risk > 0.7 else "warning" if pos.liquidation_risk > 0.3 else "safe"
+            
+            row = f"""
+                        <tr>
+                            <td>{pos.symbol}</td>
+                            <td>{pos.action.upper()}</td>
+                            <td>{pos.leverage}x</td>
+                            <td>${pos.entry_price:,.2f}</td>
+                            <td>${pos.current_price:,.2f}</td>
+                            <td class="{pnl_class}">${pos.unrealized_pnl:+,.2f}</td>
+                            <td class="{roe_class}">{pos.roe:+.2f}%</td>
+                            <td class="{risk_class}">{pos.liquidation_risk:.1%}</td>
+                            <td><span class="phoenix-score">{pos.phoenix95_score:.0f}/95</span></td>
+                        </tr>"""
+            positions_rows.append(row)
+        
+        positions_html = f"""
+            <div class="status-card">
+                <div class="status-title">📊 활성 포지션 ({len(execute_engine.active_positions)}개)</div>
+                <table class="positions-table">
+                    <thead>
+                        <tr>
+                            <th>심볼</th>
+                            <th>방향</th>
+                            <th>레버리지</th>
+                            <th>진입가</th>
+                            <th>현재가</th>
+                            <th>P&L</th>
+                            <th>ROE</th>
+                            <th>청산위험</th>
+                            <th>Phoenix95</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {"".join(positions_rows)}
+                    </tbody>
+                </table>
+            </div>"""
+    
+    # 서비스 연결 상태 표시
+    connections_html = ""
+    for service, status in execute_engine.service_connections.items():
+        status_class = "connected" if status == "connected" else "disconnected"
+        status_icon = "🟢" if status == "connected" else "🔴"
+        service_name = service.replace("_service", "").title()
+        
+        connections_html += f"""
+            <div class="connection-item">
+                <span>{status_icon} {service_name} Service</span>
+                <span class="status-value {status_class}">{status.upper()}</span>
+            </div>"""
+    
+    # 일일 P&L 색상
+    pnl_color = "#4caf50" if execute_engine.daily_pnl >= 0 else "#f44336"
+    
+    # 파이프라인 상태
+    pipeline_health = all(status == "connected" for status in execute_engine.service_connections.values())
+    pipeline_status = "🟢 완전 연결" if pipeline_health else "🟡 부분 연결"
+    
+    css_styles = """
+        body { font-family: 'Segoe UI', Arial, sans-serif; margin: 0; padding: 20px; 
+               background: linear-gradient(135deg, #1e3c72, #2a5298); color: white; }
+        .container { max-width: 1400px; margin: 0 auto; }
+        .header { text-align: center; margin-bottom: 40px; }
+        .header h1 { font-size: 2.8em; margin: 0; color: #00ff88; text-shadow: 0 0 10px rgba(0,255,136,0.3); }
+        .header .subtitle { font-size: 1.2em; color: #ffeb3b; margin: 10px 0; }
+        .status-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); 
+                       gap: 25px; margin-bottom: 35px; }
+        .status-card { background: rgba(255,255,255,0.1); border-radius: 15px; padding: 25px; 
+                       backdrop-filter: blur(10px); border: 1px solid rgba(255,255,255,0.2);
+                       box-shadow: 0 8px 25px rgba(0,0,0,0.2); transition: transform 0.3s ease; }
+        .status-card:hover { transform: translateY(-5px); }
+        .status-title { font-size: 1.4em; font-weight: bold; margin-bottom: 20px; color: #00ff88; 
+                        border-bottom: 2px solid rgba(0,255,136,0.3); padding-bottom: 10px; }
+        .status-item { display: flex; justify-content: space-between; margin: 12px 0; 
+                       padding: 8px 0; border-bottom: 1px solid rgba(255,255,255,0.1); }
+        .connection-item { display: flex; justify-content: space-between; margin: 10px 0; 
+                          padding: 8px 12px; background: rgba(255,255,255,0.05); border-radius: 8px; }
+        .status-value { font-weight: bold; color: #ffeb3b; }
+        .connected { color: #4caf50 !important; }
+        .disconnected { color: #f44336 !important; }
+        .positions-table { width: 100%; border-collapse: collapse; margin-top: 20px; }
+        .positions-table th, .positions-table td { padding: 12px; text-align: center; 
+                                                    border-bottom: 1px solid rgba(255,255,255,0.2); }
+        .positions-table th { background: rgba(0,255,136,0.2); color: #00ff88; font-weight: bold; }
+        .profit { color: #4caf50; font-weight: bold; }
+        .loss { color: #f44336; font-weight: bold; }
+        .critical { color: #ff1744; font-weight: bold; }
+        .warning { color: #ff9800; font-weight: bold; }
+        .safe { color: #4caf50; font-weight: bold; }
+        .phoenix-score { background: linear-gradient(45deg, #ff6b6b, #4ecdc4); 
+                        -webkit-background-clip: text; -webkit-text-fill-color: transparent;
+                        font-weight: bold; }
+        .footer { text-align: center; margin-top: 50px; color: rgba(255,255,255,0.8); }
+        .integration-badge { display: inline-block; background: rgba(0,255,136,0.2); 
+                           padding: 5px 10px; border-radius: 20px; margin: 0 5px; 
+                           font-size: 0.9em; border: 1px solid rgba(0,255,136,0.3); }
+    """
+    
+    html_content = f"""
+    <!DOCTYPE html>
+    <html lang="ko">
+    <head>
+        <meta charset="UTF-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1.0">
+        <title>Phoenix 95 V4 Execute Service - Integrated</title>
+        <style>
+            {css_styles}
+        </style>
+        <script>
+            setInterval(() => location.reload(), 8000); // 8초마다 새로고침
+        </script>
+    </head>
+    <body>
+        <div class="container">
+            <div class="header">
+                <h1>⚡ Phoenix 95 V4 Execute Service</h1>
+                <div class="subtitle">헤지펀드급 20x 레버리지 거래 실행 시스템 (완전 통합 버전)</div>
+                <p>포트: 8102 | 상태: <span style="color: #00ff88;">ACTIVE</span> | 파이프라인: {pipeline_status}</p>
+                <div>
+                    <span class="integration-badge">🔗 Risk Service 연동</span>
+                    <span class="integration-badge">📱 Notify Service 통합</span>
+                    <span class="integration-badge">🔥 Phoenix95 강화</span>
+                    <span class="integration-badge">⚡ uvloop 최적화</span>
+                </div>
+            </div>
+            
+            <div class="status-grid">
+                <div class="status-card">
+                    <div class="status-title">🔥 실행 통계</div>
+                    <div class="status-item">
+                        <span>총 실행 횟수:</span>
+                        <span class="status-value">{execute_engine.execution_stats['total_executions']:,}</span>
+                    </div>
+                    <div class="status-item">
+                        <span>성공 실행:</span>
+                        <span class="status-value">{execute_engine.execution_stats['successful_executions']:,}</span>
+                    </div>
+                    <div class="status-item">
+                        <span>실패 실행:</span>
+                        <span class="status-value">{execute_engine.execution_stats['failed_executions']:,}</span>
+                    </div>
+                    <div class="status-item">
+                        <span>평균 실행시간:</span>
+                        <span class="status-value">{execute_engine.execution_stats['avg_execution_time']:.1f}ms</span>
+                    </div>
+                    <div class="status-item">
+                        <span>알림 성공률:</span>
+                        <span class="status-value">{execute_engine.execution_stats.get('notify_success_rate', 0)*100:.1f}%</span>
+                    </div>
+                </div>
+                
+                <div class="status-card">
+                    <div class="status-title">💰 포지션 현황</div>
+                    <div class="status-item">
+                        <span>활성 포지션:</span>
+                        <span class="status-value">{len(execute_engine.active_positions)}</span>
+                    </div>
+                    <div class="status-item">
+                        <span>일일 P&L:</span>
+                        <span class="status-value" style="color: {pnl_color}">${execute_engine.daily_pnl:+,.2f}</span>
+                    </div>
+                    <div class="status-item">
+                        <span>총 거래 수:</span>
+                        <span class="status-value">{execute_engine.total_trades}</span>
+                    </div>
+                    <div class="status-item">
+                        <span>승률:</span>
+                        <span class="status-value">{execute_engine.execution_stats['win_rate']:.1f}%</span>
+                    </div>
+                    <div class="status-item">
+                        <span>Phoenix95 부스트:</span>
+                        <span class="status-value">{execute_engine.risk_metrics['phoenix95_boost_count']}</span>
+                    </div>
+                </div>
+                
+                <div class="status-card">
+                    <div class="status-title">🔗 서비스 연결 상태</div>
+                    {connections_html}
+                </div>
+                
+                <div class="status-card">
+                    <div class="status-title">⚙️ 시스템 설정</div>
+                    <div class="status-item">
+                        <span>레버리지:</span>
+                        <span class="status-value">{config.LEVERAGE}x (동적)</span>
+                    </div>
+                    <div class="status-item">
+                        <span>마진 모드:</span>
+                        <span class="status-value">{config.MARGIN_MODE}</span>
+                    </div>
+                    <div class="status-item">
+                        <span>손절/익절:</span>
+                        <span class="status-value">±{config.STOP_LOSS_PERCENT*100:.0f}%</span>
+                    </div>
+                    <div class="status-item">
+                        <span>Kelly 최대:</span>
+                        <span class="status-value">{config.KELLY_MAX_FRACTION*100:.1f}%</span>
+                    </div>
+                    <div class="status-item">
+                        <span>포트폴리오:</span>
+                        <span class="status-value">${config.PORTFOLIO_VALUE:,}</span>
+                    </div>
+                </div>
+                
+                <div class="status-card">
+                    <div class="status-title">🛡️ 리스크 관리</div>
+                    <div class="status-item">
+                        <span>최대 포지션:</span>
+                        <span class="status-value">{config.MAX_POSITIONS}</span>
+                    </div>
+                    <div class="status-item">
+                        <span>청산 경고:</span>
+                        <span class="status-value">{execute_engine.risk_metrics['liquidation_warnings']}</span>
+                    </div>
+                    <div class="status-item">
+                        <span>최소 신뢰도:</span>
+                        <span class="status-value">{config.MIN_CONFIDENCE*100:.0f}%</span>
+                    </div>
+                    <div class="status-item">
+                        <span>일일 손실 한도:</span>
+                        <span class="status-value">{config.MAX_DAILY_LOSS*100:.0f}%</span>
+                    </div>
+                </div>
+                
+                <div class="status-card">
+                    <div class="status-title">🚀 성능 메트릭</div>
+                    <div class="status-item">
+                        <span>uvloop 최적화:</span>
+                        <span class="status-value connected">활성화</span>
+                    </div>
+                    <div class="status-item">
+                        <span>병렬 검증:</span>
+                        <span class="status-value connected">활성화</span>
+                    </div>
+                    <div class="status-item">
+                        <span>적응형 모니터링:</span>
+                        <span class="status-value connected">활성화</span>
+                    </div>
+                    <div class="status-item">
+                        <span>Phoenix95 강화:</span>
+                        <span class="status-value connected">활성화</span>
+                    </div>
+                </div>
+            </div>
+            
+            {positions_html}
+            
+            <div class="footer">
+                <p>Phoenix 95 V4 Execute Service - Integrated | 마지막 업데이트: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</p>
+                <p>⚡ 동적 레버리지 | 🏛️ 헤지펀드급 | 🛡️ 이솔레이티드 마진 | 🔗 완전 통합</p>
+                <p>🔥 Phoenix95 분석 강화 | 📱 Notify Service 연동 | ⚡ uvloop 성능 최적화</p>
+            </div>
+        </div>
+    </body>
+    </html>
+    """
+    return HTMLResponse(content=html_content)
+
+@app.post("/execute")
+async def execute_from_risk_service(request: RiskServiceExecuteRequest):
+    """Risk Service로부터 표준화된 거래 실행 (메인 API)"""
+    try:
+        request_data = request.dict()
+        result = await execute_engine.execute_trade_from_risk_service(request_data)
+        
+        return {
+            "status": "success",
+            "service": "execute_service",
+            "execution_result": asdict(result),
+            "service_chain": f"{request.service_chain}_execute_completed",
+            "timestamp": time.time()
+        }
+        
+    except Exception as e:
+        logger.error(f"❌ Risk Service API 거래 실행 실패: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.post("/execute/legacy")
+async def execute_legacy(request: LegacyExecuteRequest):
+    """기존 호환성 거래 실행 API"""
+    try:
+        # 기존 요청을 표준 형식으로 변환
+        legacy_data = {
+            "signal_data": {
+                "signal_id": request.signal_id,
+                "symbol": request.symbol,
+                "action": request.action,
+                "price": request.price,
+                "confidence": request.confidence,
+                "source": "legacy_api"
+            },
+            "phoenix_analysis": {
+                "phoenix_score": request.phoenix95_score or 0,
+                "risk_score": 0.5,
+                "kelly_fraction": request.kelly_ratio or 0.01,
+                "leverage_recommendation": config.LEVERAGE
+            },
+            "service_chain": "legacy_direct"
+        }
+        
+        result = await execute_engine.execute_trade_from_risk_service(legacy_data)
+        
+        return {
+            "status": "success",
+            "execution_result": asdict(result),
+            "timestamp": time.time(),
+            "note": "Legacy API - 표준 API (/execute) 사용 권장"
+        }
+        
+    except Exception as e:
+        logger.error(f"❌ Legacy API 거래 실행 실패: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/health")
+async def enhanced_health_check():
+    """강화된 헬스체크 - 전체 파이프라인 상태 포함"""
+    
+    # 서비스 연결 상태 업데이트
+    service_connections = await execute_engine.update_service_connections()
+    
+    # 기본 상태
+    basic_health = {
+        "status": "healthy",
+        "service": "execute_service_integrated",
+        "version": "4.0.0-integrated",
+        "port": 8102,
+        "active_positions": len(execute_engine.active_positions),
+        "daily_pnl": execute_engine.daily_pnl
+    }
+    
+    # 파이프라인 상태
+    pipeline_health = all(status == "connected" for status in service_connections.values())
+    
+    return {
+        **basic_health,
+        "service_connections": service_connections,
+        "pipeline_status": "fully_connected" if pipeline_health else "partially_connected",
+        "can_execute_trades": service_connections.get("risk_service") == "connected",
+        "can_send_notifications": service_connections.get("notify_service") == "connected",
+        "integrations": {
+            "risk_service_integration": "active",
+            "notify_service_integration": "active",
+            "phoenix95_enhancement": "active",
+            "uvloop_optimization": "active"
+        },
+        "timestamp": time.time()
+    }
+
+@app.get("/positions")
+async def get_enhanced_positions():
+    """강화된 활성 포지션 조회 API"""
+    try:
+        positions = {}
+        for pos_id, pos in execute_engine.active_positions.items():
+            pos_dict = asdict(pos)
+            # 추가 메타데이터
+            pos_dict["risk_level"] = execute_engine._calculate_alert_level(pos)
+            pos_dict["position_age"] = time.time() - pos.created_at
+            positions[pos_id] = pos_dict
+        
+        return {
+            "status": "success",
+            "active_positions": positions,
+            "position_count": len(positions),
+            "total_margin_used": sum(pos.margin_required for pos in execute_engine.active_positions.values()),
+            "average_phoenix95_score": (
+                sum(pos.phoenix95_score for pos in execute_engine.active_positions.values()) / len(positions)
+                if positions else 0
+            ),
+            "timestamp": time.time()
+        }
+        
+    except Exception as e:
+        logger.error(f"❌ 강화 포지션 조회 실패: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.post("/positions/{position_id}/close")
+async def close_position_enhanced(position_id: str):
+    """강화된 수동 포지션 청산 API"""
+    try:
+        if position_id not in execute_engine.active_positions:
+            raise HTTPException(status_code=404, detail="포지션을 찾을 수 없습니다")
+        
+        position = execute_engine.active_positions[position_id]
+        current_price = await execute_engine._get_current_price_optimized(position.symbol)
+        
+        await execute_engine._close_position_with_notification(
+            position, current_price, "수동 청산 (API)"
+        )
+        
+        return {
+            "status": "success",
+            "message": f"포지션 {position_id} 청산 완료",
+            "final_pnl": position.realized_pnl,
+            "roe": position.roe,
+            "phoenix95_score": position.phoenix95_score,
+            "timestamp": time.time()
+        }
+        
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"❌ 강화 수동 청산 실패: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/stats")
+async def get_enhanced_statistics():
+    """강화된 상세 통계 API"""
+    try:
+        return {
+            "status": "success",
+            "statistics": execute_engine.get_enhanced_system_status(),
+            "timestamp": time.time()
+        }
+        
+    except Exception as e:
+        logger.error(f"❌ 강화 통계 조회 실패: {e}")
+        raise HTTPException(status_code=500, detail=str(e))
+
+@app.get("/api/status")
+async def api_status():
+    """API 상태 조회 (다른 서비스에서 호출용)"""
+    return {
+        "service": "execute_service",
+        "status": "active",
+        "version": "4.0.0-integrated",
+        "endpoints": {
+            "main_execution": "/execute",
+            "legacy_execution": "/execute/legacy",
+            "positions": "/positions",
+            "health": "/health",
+            "stats": "/stats"
+        },
+        "integrations": ["risk_service", "notify_service"],
+        "timestamp": time.time()
+    }
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#                              🚀 메인 실행부 (uvloop 최적화)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+if __name__ == "__main__":
+    # uvloop 성능 최적화 설치
+    uvloop.install()
+    
+    logger.info("🚀 Phoenix 95 V4 Execute Service (통합 버전) 시작")
+    logger.info(f"   포트: 8102")
+    logger.info(f"   레버리지: {config.LEVERAGE}x (동적) {config.MARGIN_MODE}")
+    logger.info(f"   익절/손절: ±{config.TAKE_PROFIT_PERCENT*100:.0f}%")
+    logger.info(f"   Kelly 최대: {config.KELLY_MAX_FRACTION*100:.1f}%")
+    logger.info(f"   포트폴리오: ${config.PORTFOLIO_VALUE:,}")
+    logger.info(f"   🔗 Risk Service: {config.RISK_SERVICE_URL}")
+    logger.info(f"   📱 Notify Service: {config.NOTIFY_SERVICE_URL}")
+    logger.info(f"   🧠 Brain Service: {config.BRAIN_SERVICE_URL}")
+    logger.info(f"   ⚡ uvloop 최적화: 활성화")
+    logger.info(f"   🔥 Phoenix95 강화: 활성화")
+    
+    try:
+        uvicorn.run(
+            "execute_service:app",
+            host="0.0.0.0",
+            port=8102,
+            reload=False,
+            log_level="info",
+            access_log=True,
+            workers=1,  # 단일 워커 (메모리 공유를 위해)
+            loop="uvloop"  # uvloop 명시적 사용
+        )
+    except KeyboardInterrupt:
+        logger.info("🛑 서비스 중단 요청")
+    except Exception as e:
+        logger.error(f"❌ 서비스 실행 오류: {e}")
+    finally:
+        logger.info("👋 Phoenix 95 V4 Execute Service (통합 버전) 종료")
